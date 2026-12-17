@@ -2,164 +2,300 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Peter Schmidl
 """
-Front-end tuning helper for videodat-extract.
+Analyses a capture and suggests which tool to run, with all settings.
 
-Finds the VideoDat data band in a VBI-preserving capture and derives the
-slicer geometry, even for re-scaled/lossy captures where the original
-BT848 numbers do not apply. Method:
-
-  1. rank rows by 'decisiveness' (bimodal black/white) to find the band
-  2. autocorrelate the band to find the byte period (10 bits)
-  3. fold modulo the period to find the start-bit phase
-  4. emit a ready-to-run main.py command (--lines / --bit-width / --phase)
+  1. fit the bit grid: averaged over many frames, start bits are always
+     bright and stop bits always dark, while data bits average out to gray
+  2. find the image rows that carry data and group those that show the same
+     broadcast line (vertical scaling spreads a line over several rows)
+  3. assemble the byte stream the way main.py does and test block checksums:
+     if they match, the capture is complete -> main.py
+     if not, bytes are missing between the lines -> recover.py
 
 Example:
     python tune.py capture.mkv
-    python tune.py dump.gray --raw-input --width 854 --height 474
+    python tune.py dump.gray --raw-input --width 2048 --height 32
 """
 import argparse
+import os
+import shlex
 import sys
 
-from main import probe_dimensions, iter_frames
+from main import probe_dimensions, iter_frames, require_ffmpeg
+from slicer import SliceParams, slice_line
+
+MIN_CONTRAST = 60
+BITS = 100                      # 10 bytes of 10 bits per line
 
 
-def decisiveness(row):
-    return sum(1 for v in row if v < 64 or v > 192) / len(row)
+def has_signal(line):
+    return max(line) - min(line) >= MIN_CONTRAST
 
 
-def autocorr_period(frames, row, W, maxlag=160):
-    acc = [0.0] * (maxlag + 1)
-    used = 0
-    for fr in frames:
-        line = fr[row * W:(row + 1) * W]
+def mean_profile(lines):
+    """Average of the contrast-normalised lines (0 = dark, 1 = bright)."""
+    acc = [0.0] * len(lines[0])
+    for line in lines:
         lo, hi = min(line), max(line)
-        if hi - lo < 60:
-            continue
-        mid = (lo + hi) / 2
-        s = [v - mid for v in line]
-        norm = sum(x * x for x in s) or 1
-        used += 1
-        for lag in range(2, maxlag + 1):
-            acc[lag] += sum(s[i] * s[i + lag] for i in range(W - lag)) / norm
-    if not used:
-        return None, []
-    ac = [a / used for a in acc]
-    peaks = [(lag, ac[lag]) for lag in range(3, maxlag)
-             if ac[lag] > ac[lag - 1] and ac[lag] >= ac[lag + 1] and ac[lag] > 0.05]
-    peaks.sort(key=lambda x: x[1], reverse=True)
-    return (peaks[0][0] if peaks else None), peaks[:6]
+        scale = 1 / (hi - lo)
+        for x, v in enumerate(line):
+            acc[x] += (v - lo) * scale
+    return [a / len(lines) for a in acc]
 
 
-def find_phase(frames, row, W, period):
-    """Fold mod period; the start bit is the cell that is consistently HIGH
-    immediately after the consistently-LOW stop cell."""
-    P = int(round(period))
-    acc = [0.0] * P
-    cnt = [0] * P
+def at(line, x):
+    k = int(x)
+    q = x - k
+    return line[k] * (1 - q) + line[k + 1] * q if q else line[k]
+
+
+def fit_grid(profile):
+    """Return (score, bit_width, phase); a perfect signal scores 1."""
+    width = len(profile)
+
+    def score(bw, phase):
+        if phase < 0 or phase + (BITS - 1) * bw > width - 2:
+            return -1
+        starts = [at(profile, phase + b * bw) for b in range(0, BITS, 10)]
+        stops = [at(profile, phase + (b + 9) * bw) for b in range(0, BITS, 10)]
+        # the weakest byte counts, so that all ten have to be in place
+        return (min(starts) - max(stops)
+                + (sum(starts) - sum(stops)) / 10) / 2
+
+    # 10 bytes at 2 Mbit/s fill 80..99 % of a line
+    lo, hi = 0.80 * width / BITS, 0.995 * width / BITS
+    step = width / BITS / 400
+    grid = []
+    for i in range(int((hi - lo) / step) + 1):
+        bw = lo + i * step
+        phase = 0.0
+        while phase + (BITS - 1) * bw <= width - 2:
+            grid.append((score(bw, phase), bw, phase))
+            phase += bw / 8
+    top = max(grid)
+    # the optimum is a plateau: take its centre
+    near = [(score(top[1] + i * step / 2, top[2] + j * top[1] / 16),
+             top[1] + i * step / 2, top[2] + j * top[1] / 16)
+            for i in range(-12, 13) for j in range(-12, 13)]
+    best = max(near)[0]
+    flat = [v for v in near if v[0] >= best - 0.03]
+    bw = sum(v[1] for v in flat) / len(flat)
+    phase = sum(v[2] for v in flat) / len(flat)
+    return score(bw, phase), bw, phase
+
+
+def slice_row(line, bw, phase):
+    """(10 bytes, margin 0..0.5), or None if start/stop bits do not fit."""
+    lo, hi = min(line), max(line)
+    if hi - lo < MIN_CONTRAST:
+        return None
+    mid = (lo + hi) / 2
+    s = [at(line, phase + i * bw) - mid for i in range(BITS)]
+    if min(s[0::10]) < 0 or max(s[9::10]) > 0:
+        return None
+    data = bytes(sum((s[b + 1 + i] < 0) << i for i in range(8))
+                 for b in range(0, BITS, 10))
+    return data, min(abs(v) for v in s) / (hi - lo)
+
+
+def refine(lines, bw, phase):
+    """Fine-tune the grid for the clearest bit decisions.
+
+    Sharp signals give many equally good settings; the centre of those is the
+    safest choice, as it stays away from the bit edges."""
+    tried = []
+    for i in range(-3, 4):
+        for j in range(-6, 7):
+            b, p = bw * (1 + i / 800), phase + j * bw / 16
+            if p < 0 or p + (BITS - 1) * b > len(lines[0]) - 2:
+                continue
+            got = [slice_row(line, b, p) for line in lines]
+            total = sum(g[1] if g else -0.5 for g in got) / len(got)
+            tried.append((total, b, p))
+    best = max(tried)[0]
+    good = [t for t in tried if t[0] >= best - 0.02]
+    return (sum(t[1] for t in good) / len(good),
+            sum(t[2] for t in good) / len(good))
+
+
+def group_rows(decoded):
+    """Group neighbouring rows that show the same broadcast line.
+
+    decoded: {row: [slice_row() result per frame]}; returns the clearest row
+    of each group."""
+    groups = []
+    for row in sorted(decoded):
+        if groups and row == groups[-1][-1] + 1:
+            same = total = 0
+            for a, b in zip(decoded[groups[-1][-1]], decoded[row]):
+                if a and b:
+                    total += 10
+                    same += sum(x == y for x, y in zip(a[0], b[0]))
+            if total and same > 0.5 * total:
+                groups[-1].append(row)
+                continue
+        groups.append([row])
+
+    def clarity(row):
+        got = [g[1] if g else 0 for g in decoded[row]]
+        return sum(got) / len(got)
+    return [max(g, key=clarity) for g in groups]
+
+
+def check_blocks(frames, width, rows, params):
+    """Assemble the stream like main.py; return (good, all) blocks."""
+    stream = bytearray()
     for fr in frames:
-        line = fr[row * W:(row + 1) * W]
-        if max(line) - min(line) < 60:
-            continue
-        for x in range(W):
-            acc[x % P] += line[x]
-            cnt[x % P] += 1
-    mean = [acc[b] / cnt[b] for b in range(P)]
-    # start-bit phase = position of the maximum mean (the always-high cell)
-    return max(range(P), key=lambda b: mean[b]), mean
+        for r in rows:
+            stream += slice_line(fr[r * width:(r + 1) * width], params) or b""
+    good = total = 0
+    pos = stream.find(b"\x56\xAE")
+    while pos >= 0:
+        if pos + 4 > len(stream):
+            break
+        size = (1 << (stream[pos + 3] & 15)) + 7
+        if stream[pos + 2] != 0xFF and size <= 519 \
+                and pos + size <= len(stream):
+            block = stream[pos:pos + size]
+            total += 1
+            good += (sum(block[2:-2]) & 0xFFFF) == (block[-2] | block[-1] << 8)
+        pos = stream.find(b"\x56\xAE", pos + 2)
+    return good, total
+
+
+def row_orders(rows):
+    """Possible transmission orders: field by field, either field first."""
+    if len(rows) == 4:
+        a, b, c, d = rows
+        return [(a, c, b, d), (b, d, a, c)]
+    return [tuple(rows)]
+
+
+def analyse(frames, width, top_rows):
+    """Return a dict with the geometry and the verdict, or None."""
+    active = []
+    for r in range(top_rows):
+        lines = [fr[r * width:(r + 1) * width] for fr in frames]
+        lines = [v for v in lines if has_signal(v)]
+        if len(lines) >= max(8, len(frames) // 5):
+            active.append((r, lines))
+
+    best = None
+    for r, lines in active:
+        some = lines[::max(1, len(lines) // 60)]
+        score, bw, phase = fit_grid(mean_profile(some))
+        if best is None or score > best[0]:
+            best = (score, r, bw, phase, some)
+    if best is None or best[0] < 0.4:
+        return None
+    _, _, bw, phase, some = best
+    bw, phase = refine(some, bw, phase)
+    bw, phase = round(bw, 3), round(phase, 1)
+
+    decoded = {}
+    for r, lines in active:
+        got = [slice_row(fr[r * width:(r + 1) * width], bw, phase)
+               for fr in frames]
+        if sum(g is not None for g in got) >= 0.6 * len(lines):
+            decoded[r] = got
+    if not decoded:
+        return None
+    rows = group_rows(decoded)
+
+    params = SliceParams(bit_width=bw, fixed_start=phase, auto_threshold=True)
+    good, total, order = max(
+        (check_blocks(frames, width, o, params) + (o,)
+         for o in row_orders(rows)), key=lambda v: v[0])
+    return {"bit_width": bw, "phase": phase, "rows": rows,
+            "data_rows": sorted(decoded), "order": order,
+            "good": good, "total": total,
+            "complete": good >= 2 and good >= 0.5 * total}
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Find VideoDat scanline/geometry.")
+    ap = argparse.ArgumentParser(
+        description="Analyse a capture and suggest the right tool and settings.")
     ap.add_argument("input")
     ap.add_argument("--width", type=int)
     ap.add_argument("--height", type=int)
-    ap.add_argument("--raw-input", action="store_true")
-    ap.add_argument("--max-frames", type=int, default=120)
+    ap.add_argument("--raw-input", action="store_true",
+                    help="input is a raw gray8 stream, not a container")
+    ap.add_argument("--max-frames", type=int, default=600)
     ap.add_argument("--top-rows", type=int, default=40,
-                    help="how many top rows to consider as the band")
+                    help="how many rows from the top to search (default: 40)")
     args = ap.parse_args(argv)
 
-    W, Hh = args.width, args.height
-    if (W is None or Hh is None) and not args.raw_input:
-        probed = probe_dimensions(args.input)
-        if probed is None:
-            ap.error("could not probe dimensions; pass --width/--height")
-        W, Hh = probed
-    if W is None or Hh is None:
+    if not os.path.isfile(args.input):
+        ap.error(f"no such file: {args.input}")
+    width, height = args.width, args.height
+    if not args.raw_input:
+        require_ffmpeg()
+        if width is None or height is None:
+            probed = probe_dimensions(args.input)
+            if probed is None:
+                ap.error("ffprobe cannot read this file as a video")
+            width, height = probed
+    if width is None or height is None:
         ap.error("--width/--height required for --raw-input")
 
+    top_rows = min(args.top_rows, height)
     frames = []
-    for fr in iter_frames(args.input, W, Hh, args.raw_input):
-        frames.append(fr)
+    for fr in iter_frames(args.input, width, height, args.raw_input):
+        frames.append(fr[:top_rows * width])
         if len(frames) >= args.max_frames:
             break
     if not frames:
         ap.error("no frames read")
+    print(f"analysed     : {len(frames)} frames, {width}x{height}")
 
-    # 1. rank rows by mean decisiveness
-    rows = min(args.top_rows, Hh)
-    scored = []
-    for r in range(rows):
-        d = sum(decisiveness(fr[r * W:(r + 1) * W]) for fr in frames) / len(frames)
-        sp = sum(1 for fr in frames if max(fr[r * W:(r + 1) * W]) - min(fr[r * W:(r + 1) * W]) >= 60)
-        scored.append((d, sp, r))
-    # require real contrast (band present in most frames), then rank by decisiveness
-    need = len(frames) * 0.5
-    scored = [s for s in scored if s[1] >= need] or scored
-    scored.sort(reverse=True)
-    print(f"{len(frames)} frames, {W}x{Hh}")
-    print("most data-like rows (decisiveness, frames-with-band, row):")
-    for d, sp, r in scored[:6]:
-        print(f"  row {r:3}  dec={d:.2f}  band-frames={sp}")
-
-    # for each contrast-bearing candidate row, derive geometry and test-decode,
-    # scoring by how many VideoDat syncs (0x56 0xAE) appear in the stream.
-    def sync_score(row, phase, bw):
-        hits = 0
-        for fr in frames:
-            line = fr[row * W:(row + 1) * W]
-            lo, hi = min(line), max(line)
-            if hi - lo < 60:
-                continue
-            mid = (lo + hi) / 2
-            prev = None
-            for g in range(int((W - phase) / bw) // 10):
-                v = 0
-                for i in range(1, 9):
-                    x = int(phase + (g * 10 + i) * bw)
-                    if x < W and line[x] >= mid:
-                        v |= (1 << (i - 1))      # lsb-first
-                v ^= 0xFF                         # invert
-                if prev == 0x56 and v == 0xAE:
-                    hits += 1
-                prev = v
-        return hits
-
-    best = None
-    for _, _, row in scored[:8]:
-        period, peaks = autocorr_period(frames, row, W)
-        if period is None:
-            continue
-        bw = period / 10.0
-        phase, _ = find_phase(frames, row, W, period)
-        score = sync_score(row, phase, bw)
-        print(f"  row {row:3}: period={period}px bit_width={bw:.2f} phase={phase} -> {score} sync")
-        if best is None or score > best[0]:
-            best = (score, row, bw, phase)
-
-    if best is None:
-        print("\nNo periodic structure found -- capture may not carry VideoDat.")
+    res = analyse(frames, width, top_rows)
+    if res is None:
+        print("No VideoDat signal found. The data lines may have been cropped "
+              "out,\nor the recording starts without them (try a larger "
+              "--max-frames).")
         return 1
-    score, row, bit_width, phase = best
-    print(f"\nbest: row {row}, bit_width {bit_width:.2f}px, phase {phase}px, {score} syncs")
 
-    raw = (f" --raw-input --width {W} --height {Hh}" if args.raw_input else "")
-    print("\nSuggested command:")
-    print(f"  python main.py {args.input} --lines {row} "
-          f"--bit-width {bit_width:.2f} --phase {phase} --auto-threshold{raw} -o out")
-    print("\n(If no blocks decode, the capture may be too lossy/short for the "
-          "checksum + 8-block voting to recover a complete file.)")
-    return 0
+    rows = res["rows"]
+    print(f"bit grid     : {res['bit_width']} px per bit, "
+          f"phase {res['phase']} px")
+    print(f"data rows    : {', '.join(map(str, res['data_rows']))}")
+    print(f"data lines   : {len(rows)} different, clearest in "
+          f"row{'s' if len(rows) > 1 else ''} {', '.join(map(str, rows))}")
+    print(f"block check  : {res['good']} of {res['total']} complete blocks "
+          "have a correct checksum")
+
+    python = os.path.splitext(os.path.basename(sys.executable))[0] or "python"
+    quoted = shlex.quote(args.input) if os.name != "nt" else f'"{args.input}"'
+    geometry = f"--bit-width {res['bit_width']} --phase {res['phase']}"
+
+    if res["complete"]:
+        raw = (f" --raw-input --width {width} --height {height}"
+               if args.raw_input else "")
+        lines = ",".join(map(str, res["order"]))
+        print("\nThe recording is complete: use main.py\n")
+        print(f"  {python} main.py {quoted} --lines {lines} {geometry} "
+              f"--auto-threshold{raw} -o out")
+        if res["good"] < 0.9 * res["total"]:
+            print("\nSome blocks are damaged (noisy signal), so files may "
+                  "contain errors.")
+        return 0
+
+    if res["total"] < 2:
+        print("\nToo few blocks in this clip for a certain verdict.")
+    if len(rows) == 2 and not args.raw_input:
+        print("\nData is missing between the lines (deinterlaced or converted "
+              "video): use recover.py\n")
+        print(f"  {python} recover.py {quoted} --lines {rows[0]},{rows[1]} "
+              f"{geometry} -o out")
+        return 0
+    if len(rows) == 2:
+        print("\nData is missing between the lines. recover.py could handle "
+              "this, but it\nneeds a video file instead of a raw stream.")
+        return 1
+    print(f"\nNo clear recommendation: found {len(rows)} data line(s) per frame. "
+          "A complete recording\nhas 4 (main.py), a deinterlaced one 2 "
+          "(recover.py). Check the rows listed above.")
+    return 1
 
 
 if __name__ == "__main__":

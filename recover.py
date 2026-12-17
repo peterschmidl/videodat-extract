@@ -43,7 +43,7 @@ import subprocess
 import sys
 import wave
 
-from main import probe_dimensions
+from main import probe_dimensions, require_ffmpeg
 
 FRAME_BYTES = 40                # 2 fields x 2 lines x 10 bytes
 BLOCK_SPACING = 268             # average, including the secondary channel
@@ -685,6 +685,7 @@ def main(argv=None):
                     help="sample rate of the audio previews")
     args = ap.parse_args(argv)
 
+    require_ffmpeg()
     dims = probe_dimensions(args.input)
     if dims is None:
         ap.error("cannot probe input")

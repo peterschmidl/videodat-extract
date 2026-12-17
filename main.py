@@ -28,11 +28,21 @@ Use --lines to point at the right rows and tools/tune.py to find them.
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
 from slicer import SliceParams, slice_line, DEFAULT_BIT_WIDTH
 from decode import VideoDatDecoder
+
+
+def require_ffmpeg():
+    """Exit with a clear message if ffmpeg/ffprobe cannot be found."""
+    missing = [t for t in ("ffmpeg", "ffprobe") if shutil.which(t) is None]
+    if missing:
+        sys.exit(f"error: {' and '.join(missing)} not found. Install ffmpeg "
+                 "and open a new terminal\n(Windows: winget install "
+                 "Gyan.FFmpeg), or run this script in WSL.")
 
 
 def probe_dimensions(path):
@@ -74,6 +84,7 @@ def iter_frames(path, width, height, raw_input):
             yield buf
     finally:
         if proc is not None:
+            proc.kill()             # the caller may stop before the end
             proc.stdout.close()
             proc.wait()
         elif path != "-":
@@ -117,6 +128,8 @@ def main(argv=None):
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
+    if not args.raw_input:
+        require_ffmpeg()
     width, height = args.width, args.height
     if (width is None or height is None) and not args.raw_input:
         probed = probe_dimensions(args.input)

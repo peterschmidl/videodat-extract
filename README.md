@@ -16,6 +16,13 @@ This tool takes a VBI-preserving video capture and recovers that data.
 | Every VideoDat line survives, in order (both fields, no dropped frames) | `main.py` |
 | Deinterlaced and/or frame-rate converted video, e.g. a typical MP4 | `recover.py` |
 
+Not sure? Run `tune.py` first. It analyses the video and prints the right
+command with all settings:
+
+```sh
+python tune.py capture.mp4
+```
+
 `main.py` is the port of MultiDec's decoder. It needs an unbroken byte stream:
 one missing line and the current block is lost. `recover.py` expects gaps. It
 puts the surviving bytes back in their original positions, merges the repeated
@@ -69,45 +76,60 @@ file contains no data. Best is an **interlaced full-field capture** in which
 every data line survives (or a raw 8-bit grayscale dump of those lines, for
 `main.py`). Deinterlaced files can only be recovered partially.
 
-Because the original code assumed the BT848 geometry (2048 samples/line at
-35.46895 MHz → ~17.73 samples per bit), the slicer must be **tuned** to your
-capture's actual pixels-per-line and the row index of the VBI lines.
+The image rows, the bit width and the position of the first bit differ from
+capture to capture. You don't have to work them out yourself: `tune.py` measures
+them. (The built-in defaults of `main.py`, rows 17 and 18 with 17.73 samples per
+bit, are those of the original BT848 capture card and rarely fit a video file.)
+
+## Usage: `tune.py`
+
+```sh
+python tune.py capture.mkv
+# or, for a raw gray dump:
+python tune.py dump.gray --raw-input --width 768 --height 576
+```
+
+Example output:
+
+```
+analysed     : 600 frames, 854x474
+bit grid     : 8.032 px per bit, phase 33.8 px
+data rows    : 0, 1, 2
+data lines   : 2 different, clearest in rows 0, 2
+block check  : 1 of 86 complete blocks have a correct checksum
+
+Data is missing between the lines (deinterlaced or converted video): use recover.py
+
+  python3 recover.py WDR.mp4 --lines 0,2 --bit-width 8.032 --phase 33.8 -o out
+```
+
+A complete recording has four different data lines per frame (two fields with
+two lines each) and correct checksums; a deinterlaced one has only two lines.
+If the recording starts without a data signal, raise `--max-frames` (default
+600).
 
 ## Usage: `main.py`
 
-1. **Find the right row + geometry** (scans for the `56 AE` sync):
+```sh
+python main.py capture.mkv --lines 0,2,1,3 --bit-width 6.75 --phase 31 --auto-threshold -o out
+```
 
-   ```sh
-   python tune.py capture.mkv
-   # or, for a raw gray dump:
-   python tune.py dump.gray --raw-input --width 768 --height 576
-   ```
-
-   It prints the best `--lines` / `--bit-width` / `--phase` and a ready-to-run command.
-
-2. **Extract**:
-
-   ```sh
-   python main.py capture.mkv --lines 17,18 --bit-width 17.73 --auto-threshold -o out
-   ```
-
-   It prints the number of lines sliced, blocks with correct and wrong checksum,
-   and the files written.
+List the rows in transmission order, i.e. field by field: `0,2,1,3`, or
+`1,3,0,2` if the fields are swapped. `tune.py` finds out which. The program
+prints the number of lines sliced, blocks with correct and wrong checksum, and
+the files written.
 
 ## Key options (`main.py`)
 
 | Option | Meaning |
 |---|---|
-| `--lines 17,18` | frame row indices carrying VideoDat |
+| `--lines 0,2,1,3` | image rows carrying VideoDat, counted from 0, in transmission order |
 | `--bit-width` | samples per bit (the sampling step) |
 | `--phase` | fixed position of the first start bit (skips the signal search) |
 | `--auto-threshold` | per-line AGC threshold (recommended for real captures) |
 | `--start-level` / `--bit-level` | signal-start and bit-decision luma levels |
 | `--no-invert` | disable the NRZ inversion (final XOR 0xFF) |
 | `--raw-input --width W --height H` | input is a raw gray8 stream |
-
-`tune.py` suggests a single row only. A field has **two** data lines, so look at
-the neighbouring rows too and pass both, e.g. `--lines 0,2`.
 
 ## Usage: `recover.py`
 
@@ -164,8 +186,9 @@ fields intact**, i.e. interlaced and at the original 25 fps.
   end-of-file blocks change the repeat pattern it relies on.
 - Where the two copies of a block disagree, some recovered bytes may be wrong.
   In the 1995 recording this affects about 280 of 4,740 blocks.
-- `selftest.py` only checks `main.py` against a synthetic signal. It does not
-  cover `recover.py` or real captures.
+- `main.py` has only been tested with synthetic signals so far, because no
+  complete real recording was available. `selftest.py` does not cover
+  `recover.py` or `tune.py`.
 
 ## Files
 
@@ -175,7 +198,7 @@ fields intact**, i.e. interlaced and at the original 25 fps.
   (`Work_VideoDat`, `Blockaustausch`, `DecodeBlockz`, …); a faithful port.
 - `main.py`: CLI, ffmpeg frame reader, dual output.
 - `recover.py`: gap-aware decoder for deinterlaced / frame-converted captures.
-- `tune.py`: estimates row, bit width and phase from the picture.
+- `tune.py`: analyses a capture and suggests the tool and its settings.
 - `selftest.py`: round-trip test of `main.py` with a generated signal.
 
 ## Provenance
