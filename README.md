@@ -59,7 +59,8 @@ KEY: 0=SOT 1=EOT 2=SOF 3=EOF 4=DATA
 Each byte is sent as 10 bits (start bit high, 8 inverted data bits LSB first,
 stop bit low), 10 bytes per line, two lines per field. Every group of blocks is
 transmitted twice. The 1995 and 1999 recordings also carry a second channel
-(ADR `01`, KEY 5/6) that is not decoded.
+(ADR `01`, KEY 5/6) that is not decoded. In the PRO7 variant, the same numbers
+stand for filler data (5) and a clock (6), so it is probably the same here.
 
 ## Background
 
@@ -81,9 +82,23 @@ recordings made before October 1993 will not work:
 | from October 1993 | 10 bytes per line, two lines per field | 1,000 bytes/s | yes |
 
 The current format uses lines 24 and 25 of the first field and lines 337 and 338
-of the second. It is compatible with Channel Videodat, the commercial service on
-PRO7, which used three lines inside the blanking interval. The signal was
-designed to survive home video recorders, so VHS tapes can still contain it.
+of the second. The signal was designed to survive home video recorders, so VHS
+tapes can still contain it.
+
+Channel Videodat, the commercial service on PRO7, used the same line signal on
+three lines inside the blanking interval. Its packets have four more header
+bytes and a scrambled payload, so **this tool cannot decode PRO7 recordings**.
+See the related projects below.
+
+## Related projects
+
+- [channel-videodat-decoder](https://github.com/itewreed/channel-videodat-decoder)
+  decodes PRO7 recordings (1990 and 1993 variants), but not the WDR format. It
+  also includes `vdb_extract.py`, which extracts pictures and pages from VideoDat
+  databases (`.VDB`). It has not been tested with files recovered by this tool.
+- [raspi-teletext](https://github.com/itewreed/raspi-teletext/tree/claude/videodat-encoder-l0e2aj)
+  (VideoDat branch) is an encoder for the PRO7 format. It sends VideoDat from a
+  Raspberry Pi or simulates a capture.
 
 ## Requirements
 
