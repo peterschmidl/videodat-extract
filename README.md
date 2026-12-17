@@ -4,10 +4,11 @@ A standalone fork of the **VideoDat** decoder from
 [MultiDec](https://github.com/denizkoekden/Multi_Dec), extracted from the
 Windows/BT848 capture application into a small, dependency-light Python tool.
 
-VideoDat was an analog datacasting system that embedded binary data into the
-**vertical blanking interval (VBI lines 17/18)** of a PAL TV signal, used,
-among others, by the **WDR Computerclub** to broadcast software and files.
-This tool takes a VBI-preserving video capture and recovers that data.
+VideoDat was an analog datacasting system that embedded binary data into a PAL
+TV signal, used, among others, by the **WDR Computerclub** to broadcast software
+and files. WDR placed the data in the **first two picture lines of each field**,
+just below the vertical blanking interval. This tool takes a video capture that
+still contains those lines and recovers the data.
 
 ## Which tool to use
 
@@ -59,6 +60,30 @@ Each byte is sent as 10 bits (start bit high, 8 inverted data bits LSB first,
 stop bit low), 10 bytes per line, two lines per field. Every group of blocks is
 transmitted twice. The 1995 and 1999 recordings also carry a second channel
 (ADR `01`, KEY 5/6) that is not decoded.
+
+## Background
+
+The WDR VideoDat makers described the system on videodat.de, which is preserved
+in the Internet Archive (in German):
+
+- [Start page](https://web.archive.org/web/20011222045841/http://www.videodat.de/index.html)
+- [Transmission format](https://web.archive.org/web/20020607184528/http://www.videodat.de/about3.html)
+- [Structure of the TV picture](https://web.archive.org/web/20020210134523/http://www.videodat.de/about2.html)
+- [History](https://web.archive.org/web/20020201195257/http://www.videodat.de/about.html)
+
+WDR used three formats over the years. This tool only decodes the last one, so
+recordings made before October 1993 will not work:
+
+| Period | Format | Data rate | Supported |
+|---|---|---|---|
+| from January 1986 | small block in the top left corner of the picture | 50 bytes/s | no |
+| from about 1988 | 2 bytes per line, two lines per field | 200 bytes/s | no |
+| from October 1993 | 10 bytes per line, two lines per field | 1,000 bytes/s | yes |
+
+The current format uses lines 24 and 25 of the first field and lines 337 and 338
+of the second. It is compatible with Channel Videodat, the commercial service on
+PRO7, which used three lines inside the blanking interval. The signal was
+designed to survive home video recorders, so VHS tapes can still contain it.
 
 ## Requirements
 
