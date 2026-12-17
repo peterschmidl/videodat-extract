@@ -1,0 +1,202 @@
+# videodat-extract
+
+A standalone fork of the **VideoDat** decoder from
+[MultiDec](https://github.com/denizkoekden/Multi_Dec), extracted from the
+Windows/BT848 capture application into a small, dependency-light Python tool.
+
+VideoDat was an analog datacasting system that embedded binary data into the
+**vertical blanking interval (VBI lines 17/18)** of a PAL TV signal — used,
+among others, by the **WDR Computerclub** to broadcast software and files.
+This tool takes a VBI-preserving video capture and recovers that data.
+
+## Which tool to use
+
+| Your capture | Tool |
+|---|---|
+| Every VideoDat line survives, in order (both fields, no dropped frames) | `main.py` |
+| Deinterlaced and/or frame-rate converted video, e.g. a typical MP4 | `recover.py` |
+
+`main.py` is the port of MultiDec's decoder. It needs an unbroken byte stream:
+one missing line and the current block is lost. `recover.py` expects gaps. It
+puts the surviving bytes back in their original positions, merges the repeated
+copies of each block, and reports exactly which bytes were never captured.
+
+## What they produce
+
+`main.py`:
+
+| Output | File | Origin in MultiDec |
+|---|---|---|
+| Raw sliced byte stream | `<outdir>/VideoDat.raw` | `VD_RAW` mode / `VideoDat_Flush` |
+| Reconstructed payload files | `<outdir>/<dir>/<files>` + `VideoDat.txt` | live block decoder (`VBI_VDAT_DecodeBlockz`) |
+
+`recover.py`:
+
+| Output | File |
+|---|---|
+| Recovered files, missing bytes written as `0x00` | `<outdir>/<file>` |
+| List of the missing byte ranges | `<outdir>/<file>.missing.txt` |
+| Payload fragment (gaps `0x80`), if the clip contains no start-of-file block | `<outdir>/fragment_LBNxx-yy.bin` |
+| Audio preview with interpolated gaps, for fragments and voice files | `<outdir>/*_preview.wav` |
+
+Characters of a file name that were not captured are replaced by `_`.
+
+## Frame format
+
+```
+sync 0x56 0xAE | ADR | SYS(interleave,length) | LBN | KEY | payload | CSL CSH
+KEY: 0=SOT 1=EOT 2=SOF 3=EOF 4=DATA
+```
+
+Each byte is sent as 10 bits (start bit high, 8 inverted data bits LSB first,
+stop bit low), 10 bytes per line, two lines per field. Every group of blocks is
+transmitted twice. The 1995 and 1999 recordings also carry a second channel
+(ADR `01`, KEY 5/6) that is not decoded.
+
+## Requirements
+
+- Python 3.8+
+- `ffmpeg` / `ffprobe` 5.1 or newer on `PATH` (for `-fps_mode`; not needed for
+  raw gray input to `main.py`). On Windows, running the scripts in WSL works.
+
+No third-party Python packages.
+
+## Important: the input
+
+The VideoDat lines must be visible in the video, typically as flickering black
+and white dashes in the top image rows. Many digitizers crop them out; such a
+file contains no data. Best is an **interlaced full-field capture** in which
+every data line survives (or a raw 8-bit grayscale dump of those lines, for
+`main.py`). Deinterlaced files can only be recovered partially.
+
+Because the original code assumed the BT848 geometry (2048 samples/line at
+35.46895 MHz → ~17.73 samples per bit), the slicer must be **tuned** to your
+capture's actual pixels-per-line and the row index of the VBI lines.
+
+## Usage: `main.py`
+
+1. **Find the right row + geometry** (scans for the `56 AE` sync):
+
+   ```sh
+   python tune.py capture.mkv
+   # or, for a raw gray dump:
+   python tune.py dump.gray --raw-input --width 768 --height 576
+   ```
+
+   It prints the best `--lines` / `--bit-width` / `--phase` and a ready-to-run command.
+
+2. **Extract**:
+
+   ```sh
+   python main.py capture.mkv --lines 17,18 --bit-width 17.73 --auto-threshold -o out
+   ```
+
+   It prints the number of lines sliced, blocks with correct and wrong checksum,
+   and the files written.
+
+## Key options (`main.py`)
+
+| Option | Meaning |
+|---|---|
+| `--lines 17,18` | frame row indices carrying VideoDat |
+| `--bit-width` | samples per bit (the sampling step) |
+| `--phase` | fixed position of the first start bit (skips the signal search) |
+| `--auto-threshold` | per-line AGC threshold — recommended for real captures |
+| `--start-level` / `--bit-level` | signal-start and bit-decision luma levels |
+| `--no-invert` | disable the NRZ inversion (final XOR 0xFF) |
+| `--raw-input --width W --height H` | input is a raw gray8 stream |
+
+`tune.py` suggests a single row only. A field has **two** data lines, so look at
+the neighbouring rows too and pass both, e.g. `--lines 0,2`.
+
+## Usage: `recover.py`
+
+```sh
+python recover.py capture.mp4 -o out
+```
+
+| Option | Meaning |
+|---|---|
+| `--lines 0,2` | the two data lines; each a row or a weighted mix of rows, e.g. `"0*0.3+1,2+3*0.8-1*0.15"` |
+| `--bit-width 8.02` | samples per bit |
+| `--phase 35` | position of the first start bit |
+| `--adr 86` | address of the data channel in hex (default: detected) |
+| `--rate 11025` | sample rate of the audio previews |
+
+The defaults fit an 854x474 capture whose data sits in rows 0 and 2.
+
+## Worked example: a deinterlaced broadcast recording
+
+The recordings themselves are not part of this repository. The figures below
+come from an 854x474 h264 MP4 (45 minutes) of a 1995 WDR Computerclub broadcast
+whose data lines survived in the top image rows.
+
+```sh
+python recover.py WDR.mp4 -o out
+```
+
+The transmission is named `WDRCC-03` and dated 11 March 1995:
+
+| File | Size | Recovered |
+|---|---|---|
+| `WDRCC-03.VDB` (container, starts with a voice clip) | 911,872 bytes | 77.0 % |
+| `WDRCC-03.IDX` | 378 bytes | 54.8 % |
+| `WDRCC-03.EXE` (LHa self-extracting archive) | about 289,680 bytes | 76.4 % |
+
+**Why not 100 %?** Compression is not the problem; almost every line decodes
+without framing errors. The data is missing from the video:
+
+- Deinterlacing kept one field per frame, so only 20 of the 40 bytes sent per
+  frame are left.
+- Converting 25 to 24.486 fps dropped one frame in every 47.6.
+- Each block is sent only twice, and the second copy fills only part of the
+  gaps of the first.
+
+No decoder can restore those bytes. Complete files need a capture with **both
+fields intact**, i.e. interlaced and at the original 25 fps.
+
+## Known limitations
+
+- `recover.py` does not yet handle transmissions made of many small files. A
+  640x480 recording from February 1999 (`VDP0299`, HTML pages and GIFs) slices
+  well with `--bit-width 6.0 --phase 35.5 --lines "0*0.3+1,2+3*0.8-1*0.15"`, but
+  the files are not reconstructed correctly: short last blocks and
+  end-of-file blocks change the repeat pattern it relies on.
+- Where the two copies of a block disagree, some recovered bytes may be wrong.
+  In the 1995 recording this affects about 280 of 4,740 blocks.
+- `selftest.py` only checks `main.py` against a synthetic signal. It does not
+  cover `recover.py` or real captures.
+
+## Files
+
+- `slicer.py` — sample-level front-end (`VBI_decode_line`, `VBI_VDatScan`,
+  `VBI_AGC`); the geometry-dependent half, tunable via `SliceParams`.
+- `decode.py` — byte-level block decoder + file reconstruction
+  (`Work_VideoDat`, `Blockaustausch`, `DecodeBlockz`, …); a faithful port.
+- `main.py` — CLI, ffmpeg frame reader, dual output.
+- `recover.py` — gap-aware decoder for deinterlaced / frame-converted captures.
+- `tune.py` — estimates row, bit width and phase from the picture.
+- `selftest.py` — round-trip test of `main.py` with a generated signal.
+
+## Provenance
+
+Logic ported from `MULTIDEC/BT848.C` of MultiDec. Original is Windows-only and
+reads a live BT848 capture-card DMA buffer; this fork replaces the capture loop
+with a file reader and parameterizes the fixed BT848 geometry. The byte-level
+decode follows the original, with two additions: buffered blocks are flushed at
+end-of-stream, and directories and files are only created from headers with a
+correct checksum. `recover.py` is new and not part of MultiDec.
+
+## License
+
+GNU General Public License, version 2 or (at your option) any later version; see
+[LICENSE](LICENSE). This is the license of MultiDec, from which the decoder is
+derived:
+
+- MultiDec, Copyright (C) 1999-2002 Espresso
+- `BT848.C` is based on code by Ralph Metzler and Marcus Metzler (1996-98) and
+  Gerd Knorr (1997-98)
+- Python port and changes, Copyright (C) 2026 Peter Schmidl
+
+The program comes without any warranty. The license covers this software only,
+not recordings or files extracted with it.

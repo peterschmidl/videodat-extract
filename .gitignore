@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Captures
+*.mp4
+*.mkv
+*.avi
+*.gray
+
+# Decoder output
+/out/
+/videodat_out/
+
+# Editors
+.vs/
+.vscode/
+
+# OS files
+Thumbs.db
+desktop.ini
+.DS_Store

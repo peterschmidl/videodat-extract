@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Peter Schmidl
+# Based on MULTIDEC/BT848.C from MultiDec, Copyright (C) 2000 Espresso,
+# itself based on code by Ralph Metzler, Marcus Metzler and Gerd Knorr.
+# Ported to Python and modified in 2026.
+"""
+Gap-aware VideoDat decoder for deinterlaced / frame-rate-converted captures.
+
+main.py (the MultiDec port) needs every transmitted byte in order. A capture
+that was deinterlaced keeps only one field per frame, so of each 40 bytes sent
+per frame (2 fields x 2 lines x 10 bytes) only 20 are left; a frame-rate
+conversion additionally drops or repeats whole frames. The surviving bytes are
+fine, but a sequential decoder loses its place immediately.
+
+This tool puts every surviving byte back at its position in the original
+stream and then merges the copies of each block:
+
+  1. slice two rows per frame on a fixed bit grid
+  2. find block headers (56 AE ADR SYS) and use the known block lengths to
+     detect dropped / repeated frames between them
+  3. number the blocks: the WDR transmission sends each group of (normally
+     four) blocks twice in a row, so every block exists in two copies
+  4. merge the copies, verify against the checksum, and write the files with
+     an exact list of the bytes that were never captured
+
+Missing bytes are written as 0x00 (0x80 in fragments) and are listed in
+<name>.missing.txt. Nothing is guessed, except in the *_preview.wav audio
+files, where gaps are interpolated to make them listenable.
+
+    python recover.py sample.mp4 -o out
+    python recover.py WDR_1999.mp4 -o out --bit-width 6.0 --phase 35.5 \\
+        --lines "0*0.3+1,2+3*0.8-1*0.15"
+"""
+
+import argparse
+import collections
+import itertools
+import os
+import re
+import struct
+import subprocess
+import sys
+import wave
+
+from main import probe_dimensions
+
+FRAME_BYTES = 40                # 2 fields x 2 lines x 10 bytes
+BLOCK_SPACING = 268             # average, including the secondary channel
+DATA_ADR = 0x86                 # data channel; main() detects the real one
+AUX_ADR = 0x01                  # secondary (KEY 5/6) channel
+
+
+def wire_len(sys_byte):
+    """Bytes on the wire for a block: sync, 4 header, 2^n-1 payload, checksum."""
+    return (1 << (sys_byte & 15)) + 7
+
+
+def probe_fps(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=r_frame_rate", "-of", "csv=p=0", path],
+        capture_output=True, text=True).stdout.strip().strip(",")
+    try:
+        num, den = out.split("/")
+        return int(num) / int(den)
+    except (ValueError, ZeroDivisionError):
+        return 25.0
+
+
+# ---------------------------------------------------------------- slicing
+
+def parse_mix(spec):
+    """'2+3*0.8-1*0.15' -> {2: 1.0, 3: 0.8, 1: -0.15} (row: weight)."""
+    mix = {}
+    for sign, row, weight in re.findall(
+            r"([+-]?)(\d+)(?:\*([\d.]+))?", spec.replace(" ", "")):
+        mix[int(row)] = float(weight or 1) * (-1 if sign == "-" else 1)
+    return mix
+
+
+def read_lines(path, width, mixes, phase, bit_width):
+    """Yield per frame a list of 20 byte values (None where a line is bad).
+
+    Each data line is a weighted mix of image rows: vertical scaling spreads a
+    broadcast line over neighbouring rows, and the mix undoes that."""
+    nrows = max(max(m) for m in mixes) + 1
+    cells = [phase + i * bit_width for i in range(100)]
+    grid = [(int(x), x - int(x)) for x in cells]
+    if grid[-1][0] + 1 >= width:
+        sys.exit("bit grid is wider than the picture: check --phase/--bit-width")
+    # passthrough: ffmpeg's default would insert/drop frames to even out pts
+    proc = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-i", path, "-an",
+         "-vf", f"crop={width}:{nrows}:0:0:exact=1", "-fps_mode", "passthrough",
+         "-f", "rawvideo", "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
+    size = width * nrows
+    while True:
+        buf = proc.stdout.read(size)
+        if len(buf) < size:
+            break
+        frame = []
+        for mix in mixes:
+            line = None
+            for r, w in mix.items():
+                row = buf[r * width:(r + 1) * width]
+                if line is None:
+                    line = row if w == 1 else [w * v for v in row]
+                else:
+                    line = [a + w * v for a, v in zip(line, row)]
+            lo, hi = min(line), max(line)
+            if hi - lo < 90:
+                frame += [None] * 10
+                continue
+            mid = (lo + hi) / 2
+            s = [line[k] * (1 - q) + line[k + 1] * q >= mid for k, q in grid]
+            if not all(s[0::10]) or any(s[9::10]):  # start high, stop low
+                frame += [None] * 10
+                continue
+            frame += [sum((not s[b + 1 + i]) << i for i in range(8))
+                      for b in range(0, 100, 10)]
+        yield frame
+    proc.stdout.close()
+    if proc.wait():
+        sys.exit("ffmpeg failed")
+
+
+def detect_adr(frames):
+    """The data channel is the most frequent address with KEY 4 blocks."""
+    seen = collections.Counter()
+    for a in frames:
+        for i in range(15):
+            if a[i] == 0x56 and a[i + 1] == 0xAE and a[i + 5] == 4 \
+                    and a[i + 3] is not None and a[i + 3] & 0x8F == 0x88:
+                seen[a[i + 2]] += 1
+    return seen.most_common(1)[0][0] if seen else DATA_ADR
+
+
+# ------------------------------------------------- distances between headers
+
+def build_distances(max_blocks=12):
+    """distance -> [(cost, n256, n128, n8, n32, stuffed bytes), ...]."""
+    table = collections.defaultdict(list)
+    for a in range(max_blocks):
+        for b in range(3):
+            for c in range(3):
+                for d in range(2):      # 32-byte blocks only start files
+                    for e in range(3):
+                        table[a * 263 + b * 135 + c * 15 + d * 39 + e].append(
+                            (b + 2 * c + 9 * d + 4 * e, a, b, c, d, e))
+    return table
+
+
+def lbn_steps():
+    """(lbn, lbn) -> how many data blocks apart the two can be."""
+    steps = collections.defaultdict(set)
+    for tx in range(600):
+        for n in range(1, 16):
+            steps[tx_to_block(tx) & 255, tx_to_block(tx + n) & 255].add(n)
+    return steps
+
+
+class Timeline:
+    """Maps captured frames to their true frame number in the broadcast."""
+
+    def __init__(self, frames):
+        self.frames = frames
+        self.n = len(frames)
+        self.repeat = [f > 0 and frames[f] == frames[f - 1]
+                       for f in range(self.n)]
+        self.anchors = []       # (frame, index, adr, sys, lbn)
+        for f, a in enumerate(frames):
+            if self.repeat[f]:
+                continue
+            for i in range(17):
+                if (a[i] == 0x56 and a[i + 1] == 0xAE and a[i + 2] in (DATA_ADR, AUX_ADR)
+                        and a[i + 3] is not None and (a[i + 3] & 15) < 10):
+                    lbn = a[i + 4] if i + 4 < 20 else None
+                    # SYS bits 4-6 count block groups, so they must match LBN
+                    if lbn is not None and a[i + 2] == DATA_ADR and \
+                            (a[i + 3] >> 4 & 7) != (lbn + 1) // 4 % 8:
+                        lbn = None
+                    self.anchors.append((f, i, a[i + 2], a[i + 3], lbn))
+        self.dist = build_distances()
+        self.steps = lbn_steps()
+        self.base = list(range(self.n))
+
+    def slack(self, x, y):
+        """Frames missing between two headers, and what lies between them."""
+        d = ((self.base[y[0]] - self.base[x[0]]) * FRAME_BYTES
+             + y[1] - x[1] - wire_len(x[3]))
+        steps = None
+        if x[2] == y[2] == DATA_ADR and None not in (x[4], y[4]):
+            steps = self.steps.get((x[4], y[4]), ())
+        best = None
+        for s in range(-5, 8):
+            for hit in self.dist.get(d + s * FRAME_BYTES, ()):
+                cost = hit[0] + 5 * abs(s)
+                if steps is not None and not any(
+                        hit[1] + hit[4] + 1 <= n <= hit[1] + hit[4] + hit[3] + 1
+                        for n in steps):
+                    cost += 12
+                if best is None or cost < best[0]:
+                    best = (cost, s, hit[1:])
+        return best
+
+    def fit_periodic_drops(self, fps):
+        """A 25 -> x fps conversion drops frames at a fixed period."""
+        if not 20 < fps < 24.99:
+            return None
+        spans = []
+        for x, y in zip(self.anchors, self.anchors[1:]):
+            r = self.slack(x, y)
+            if r and r[1] == 1 and y[0] - x[0] < 30:
+                spans.append((x[0], y[0]))
+        if len(spans) < 20:
+            return None
+        nominal = 1 / (25 / fps - 1)
+        best = (0,)
+        for dp in range(-60, 61):
+            period = nominal + dp * 0.0005
+            hist = [0] * 200
+            for lo, hi in spans:
+                for k in range(200):
+                    if (k * period / 200 - lo) % period < hi - lo:
+                        hist[k] += 1
+            m = max(hist)
+            if m > best[0]:
+                best = (m, period, hist.index(m) * period / 200)
+        hits, period, phase = best
+        if hits < 0.7 * len(spans):
+            return None
+        self.base = [f + int((f - phase) // period) + 1 for f in range(self.n)]
+        return period, phase, hits, len(spans)
+
+
+# ---------------------------------------------------------- block numbering
+
+def tx_to_block(tx):
+    """Transmission slot -> block number: 0 0, 1 2 1 2, then 3456 3456 ..."""
+    if tx < 6:
+        return (0, 0, 1, 2, 1, 2)[tx]
+    group, slot = divmod(tx - 6, 8)
+    return 3 + group * 4 + slot % 4
+
+
+class Assembler:
+    """Places frames on the broadcast timeline and cuts out the blocks."""
+
+    def __init__(self, tl, stats):
+        self.tl, self.stats = tl, stats
+        self.place()
+
+    # -- frames -> slots ---------------------------------------------------
+    def place(self):
+        """First placement: header distances say how many frames are missing
+        or surplus between two headers, not yet exactly where."""
+        tl = self.tl
+        self.slot = [None if tl.repeat[f] else tl.base[f] for f in range(tl.n)]
+        self.gaps = []
+        shift, done = 0, 0
+        for x, y in zip(tl.anchors, tl.anchors[1:]):
+            gap = tl.slack(x, y)
+            self.gaps.append(gap)
+            s = gap[1] if gap else 0
+            q = y[0]
+            if s < 0:           # surplus frames: cut at the repeated ones
+                reps = [f for f in range(x[0] + 1, y[0] + 1) if tl.repeat[f]]
+                if reps:
+                    q = reps[0] + 1
+            for f in range(done, q):
+                if self.slot[f] is not None:
+                    self.slot[f] += shift
+            shift += s
+            for f in range(q, y[0]):
+                if self.slot[f] is not None:
+                    self.slot[f] += shift
+            done = max(done, y[0])
+        for f in range(done, tl.n):
+            if self.slot[f] is not None:
+                self.slot[f] += shift
+        self.at = {}
+        for f, t in enumerate(self.slot):
+            if t is None:
+                continue
+            if t in self.at:    # collision: position of both is doubtful
+                self.slot[f] = None
+                self.stats["collisions"] += 1
+            else:
+                self.at[t] = f
+
+    def byte(self, pos):
+        t, i = divmod(pos, FRAME_BYTES)
+        f = self.at.get(t)
+        return None if f is None or i >= 20 else self.tl.frames[f][i]
+
+    # -- slots -> blocks ---------------------------------------------------
+    def cut(self):
+        """List of (position, adr, sys, lbn, size) for every block; a plain
+        number stands for a break and the blocks presumably lost in it."""
+        tl, out = self.tl, []
+        for k, x in enumerate(tl.anchors):
+            if self.slot[x[0]] is None:
+                out.append(0)
+                continue
+            pos = self.slot[x[0]] * FRAME_BYTES + x[1]
+            if k == 0:          # the clip starts in the middle of the stream
+                edge = [(pos - 263 * j, DATA_ADR, 0x88, None)
+                        for j in range(3, 0, -1)]
+                out += edge if x[2] == DATA_ADR else []
+            size = wire_len(x[3])
+            if k == len(tl.anchors) - 1 or self.gaps[k] is None:
+                out.append((pos, x[2], x[3], x[4], size))
+                if k < len(self.gaps):
+                    y = tl.anchors[k + 1]
+                    dist = ((tl.base[y[0]] - tl.base[x[0]]) * FRAME_BYTES
+                            + y[1] - x[1] - size)
+                    out.append(max(0, round(dist / BLOCK_SPACING)))
+                continue
+            a, b, c, d, stuffed = self.gaps[k][2]
+            body = [self.byte(pos + i) for i in range(size + stuffed)]
+            extra = stuffed if stuffed and (a == 0 or any(
+                body[i:i + 3] == [0x56, 0xAE, 0xFF]
+                for i in range(6, size))) else 0
+            out.append((pos, x[2], x[3], x[4], size + extra))
+            pos += size + extra
+            for adr, code in self.arrange(pos, a, b, c, d):
+                out.append((pos, adr, code | (0x80 if adr == DATA_ADR else 0),
+                            None, (1 << code) + 7))
+                pos += (1 << code) + 7
+        return [b if isinstance(b, int) or len(b) == 5 else b + (263,)
+                for b in out]
+
+    def arrange(self, pos, a, b, c, d):
+        """Order of the partly hidden blocks between two visible headers."""
+        # 8-byte blocks are normally secondary-channel filler, but end-of-file
+        # and end-of-transmission blocks on the data channel are as short.
+        best = None
+        for eofs in range(c + 1):
+            kinds = ([(DATA_ADR, 8)] * a + [(1, 7)] * b
+                     + [(1, 3)] * (c - eofs) + [(DATA_ADR, 3)] * eofs
+                     + [(DATA_ADR, 5)] * d)
+            orders = [tuple(kinds)]
+            if b + c + d and len(kinds) < 7:
+                orders = sorted(set(itertools.permutations(kinds)))
+            for order in orders:
+                p, score = pos, 0
+                for adr, code in order:
+                    for i, want in enumerate((0x56, 0xAE, adr)):
+                        v = self.byte(p + i)
+                        if v is not None:
+                            score += 1 if v == want else -3
+                    v = self.byte(p + 3)
+                    if v is not None:
+                        ok = v & 15 == code and v >> 7 == adr >> 7
+                        score += 1 if ok else -3
+                    p += (1 << code) + 7
+                if best is None or score > best[0]:
+                    best = (score, order)
+        return best[1]
+
+    def number(self, cuts):
+        """Give the data blocks their running number."""
+        def first_slot(at):
+            # Which of its two copies is the first numbered header? The right
+            # choice is the one that predicts the headers after it.
+            best = None
+            for base in range(1024):
+                if tx_to_block(base) & 255 != cuts[at][3]:
+                    continue
+                t, hits = base, 0
+                for c in cuts[at:at + 40]:
+                    if isinstance(c, int):
+                        break
+                    if c[1] == DATA_ADR:
+                        if c[3] is not None:
+                            hits += tx_to_block(t) & 255 == c[3]
+                        t += 1
+                if best is None or hits > best[0]:
+                    best = (hits, base)
+            return best[1]
+
+        first = next((k for k, c in enumerate(cuts)
+                      if not isinstance(c, int) and c[1] == DATA_ADR
+                      and c[3] is not None), None)
+        if first is None:
+            return []
+        tx = first_slot(first)
+        tx -= sum(1 for c in cuts[:first]
+                  if not isinstance(c, int) and c[1] == DATA_ADR)
+        slack, out = 12, []
+        for c in cuts:
+            if isinstance(c, int):
+                self.stats["breaks"] += 1
+                tx += c
+                slack = 60
+                continue
+            pos, adr, sys_byte, lbn, size = c
+            if adr != DATA_ADR:
+                continue
+            if lbn is not None:
+                for delta in sorted(range(-slack, slack + 1), key=abs):
+                    if tx + delta >= 0 and tx_to_block(tx + delta) & 255 == lbn:
+                        self.stats["renumbered"] += delta != 0
+                        tx += delta
+                        break
+                slack = 12
+            if tx >= 0:
+                out.append((pos, tx_to_block(tx), sys_byte, size))
+            tx += 1
+        return out
+
+    # -- fine placement ----------------------------------------------------
+    def refine(self, blocks):
+        """Frames next to a hole may belong into the hole. The other copy of
+        the same block decides."""
+        copies = collections.defaultdict(list)
+        for pos, num, _, size in blocks:
+            copies[num].append((pos, size))
+        twins = collections.defaultdict(list)       # slot -> [(i, j, delta)]
+        for group in copies.values():
+            for p, size in group:
+                for p2, size2 in group:
+                    if p2 == p or size != size2:
+                        continue
+                    for t in range(p // FRAME_BYTES,
+                                   (p + size - 1) // FRAME_BYTES + 1):
+                        lo = max(0, p - t * FRAME_BYTES)
+                        hi = min(20, p + size - t * FRAME_BYTES)
+                        if lo < hi:
+                            twins[t].append((lo, hi, p2 - p))
+
+        def score(f, t):
+            total, row = 0, self.tl.frames[f]
+            for lo, hi, delta in twins.get(t, ()):
+                for i in range(lo, hi):
+                    if row[i] is not None:
+                        v = self.byte(t * FRAME_BYTES + i + delta)
+                        if v is not None:
+                            total += 1 if v == row[i] else -3
+            return total
+
+        moved = 0
+        used = sorted(self.at)
+        holes = [t for a, b in zip(used, used[1:]) for t in range(a + 1, b)
+                 if b - a < 6]
+        for hole in holes:
+            if hole in self.at:
+                continue
+            best = (0, 0, 0)
+            for way in (1, -1):         # pull frames from the right / left
+                gain = 0
+                for k in range(1, 40):
+                    f = self.at.get(hole + way * k)
+                    if f is None:
+                        break
+                    t = hole + way * k
+                    gain += score(f, t - way) - score(f, t)
+                    if gain > best[0]:
+                        best = (gain, way, k)
+            gain, way, count = best
+            if gain >= 8:
+                for k in range(1, count + 1):
+                    f = self.at.pop(hole + way * k)
+                    self.at[hole + way * (k - 1)] = f
+                    self.slot[f] = hole + way * (k - 1)
+                moved += count
+        self.stats["moved"] += moved
+        return moved
+
+    def run(self):
+        for _ in range(6):
+            blocks = self.number(self.cut())
+            if not self.refine(blocks):
+                break
+        for key in ("breaks", "renumbered"):
+            self.stats[key] = 0
+        return self.number(self.cut())
+
+    def bodies(self, blocks):
+        """Yield (number, sys, bytes) with 56 AE FF stuffing undone."""
+        for pos, num, sys_byte, size in blocks:
+            body = [self.byte(pos + i) for i in range(size)]
+            for i in range(size - 1, 7, -1):
+                if len(body) > wire_len(sys_byte) and \
+                        body[i - 2:i + 1] == [0x56, 0xAE, 0xFF]:
+                    del body[i]
+            if len(body) == wire_len(sys_byte):
+                yield num, sys_byte, body
+            else:               # a stuffed byte fell into a gap: unknown place
+                self.stats["unstuffable"] += 1
+
+
+class Merger:
+    """Collects the received copies of each block."""
+
+    def __init__(self):
+        self.votes = collections.defaultdict(
+            lambda: collections.defaultdict(collections.Counter))
+        self.sys = {}
+
+    def add(self, number, sys_byte, body):
+        self.sys.setdefault(number, sys_byte)
+        for i, v in enumerate(body):
+            if v is not None:
+                self.votes[number][i][v] += 1
+
+
+# --------------------------------------------------------------- finishing
+
+def finish(merger, stats):
+    """number -> (key, payload list with None for gaps, state)."""
+    out = {}
+    for num in sorted(merger.votes):
+        size = wire_len(merger.sys[num])
+        body = [None] * size
+        stats["suspect"] += any(len(c) > 1 for c in merger.votes[num].values())
+        for i, c in merger.votes[num].items():
+            if i >= size:
+                continue
+            ranked = c.most_common(2)
+            if len(ranked) > 1:
+                stats["conflicts"] += 1
+                if ranked[0][1] == ranked[1][1]:
+                    continue                    # undecidable: treat as missing
+            stats["overlap"] += sum(c.values()) > 1
+            body[i] = ranked[0][0]
+        body[0], body[1], body[2], body[4] = 0x56, 0xAE, DATA_ADR, num & 255
+        # SYS is known from its length code plus the group counter
+        if body[3] is None:
+            body[3] = 0x80 | ((num + 1) // 4 % 8) << 4 | merger.sys[num] & 15
+        gaps = [i for i, v in enumerate(body[:-2]) if v is None]
+        if gaps == [5]:
+            body[5], gaps = 4, []
+        state = "gaps"
+        if body[-1] is not None and body[-2] is not None:
+            want = body[-2] | body[-1] << 8
+            have = sum(v for v in body[2:-2] if v is not None)
+            if len(gaps) == 1 and 0 <= (want - have) & 0xFFFF < 256:
+                body[gaps[0]] = (want - have) & 0xFFFF
+                state = "repaired"
+            elif not gaps:
+                state = "ok" if want == have & 0xFFFF else "bad"
+        elif not gaps:
+            state = "unverified"
+        out[num] = (body[5], body[6:-2], state)
+    return out
+
+
+def text_gaps(missing):
+    runs, start = [], None
+    prev = None
+    for m in missing:
+        if prev is None or m != prev + 1:
+            if start is not None:
+                runs.append((start, prev))
+            start = m
+        prev = m
+    if start is not None:
+        runs.append((start, prev))
+    return runs
+
+
+def write_file(path, data, filler):
+    missing = [i for i, v in enumerate(data) if v is None]
+    with open(path, "wb") as f:
+        f.write(bytes(filler if v is None else v for v in data))
+    with open(path + ".missing.txt", "w") as f:
+        f.write(f"# {len(missing)} of {len(data)} bytes were never captured\n"
+                "# first-last (decimal offsets, inclusive)\n")
+        for a, b in text_gaps(missing):
+            f.write(f"{a}-{b}\n")
+    return len(missing)
+
+
+def write_preview(path, samples, rate):
+    """8-bit mono WAV with linear interpolation across the gaps."""
+    s = list(samples)
+    known = [i for i, v in enumerate(s) if v is not None]
+    if not known:
+        return
+    s[:known[0]] = [s[known[0]]] * known[0]
+    s[known[-1] + 1:] = [s[known[-1]]] * (len(s) - known[-1] - 1)
+    for a, b in zip(known, known[1:]):
+        for i in range(a + 1, b):
+            s[i] = round(s[a] + (s[b] - s[a]) * (i - a) / (b - a))
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(1)
+        w.setframerate(rate)
+        w.writeframes(bytes(s))
+
+
+def dos_time(raw):
+    if None in raw:
+        return "unknown"
+    t, d = struct.unpack("<HH", bytes(raw))
+    return (f"{1980 + (d >> 9)}-{d >> 5 & 15:02}-{d & 31:02} "
+            f"{t >> 11:02}:{t >> 5 & 63:02}:{(t & 31) * 2:02}")
+
+
+def printable(raw):
+    return "".join("?" if v is None else chr(v) if 32 <= v < 127 else "."
+                   for v in raw)
+
+
+def write_outputs(blocks, outdir, rate):
+    if not blocks:
+        print("no blocks recovered")
+        return
+    first, last = min(blocks), max(blocks)
+    if 0 in blocks and len(blocks[0][1]) < 255:
+        p = blocks[0][1]
+        size = p[6] or 0
+        print(f"transmission : '{printable(p[7:7 + size])}', {p[4]} files, "
+              f"dated {dos_time(p[:4])}")
+    num, wrote = first, False
+    while num <= last:
+        b = blocks.get(num)
+        if not (b and b[0] == 2 and len(b[1]) < 255):
+            num += 1
+            continue
+        p = b[1]
+        name = printable(p[13:13 + (p[12] or 12)]).replace("?", "_").strip(".")
+        if None in p[4:8]:
+            size = None
+        else:
+            size = int.from_bytes(bytes(p[4:8]), "little")
+        data, n = [], num + 1
+        while n <= last and (size is None or len(data) < size):
+            b = blocks.get(n)
+            if b and len(b[1]) < 255:
+                # end-of-file is always followed by another control block; a
+                # lone short block inside a file is a misread header
+                after = blocks.get(n + 1)
+                if size is None and (after is None or len(after[1]) < 255):
+                    break
+                b = None
+            data += b[1] if b else [None] * 255
+            n += 1
+        got = len(data)
+        if size is not None:
+            data = (data + [None] * max(0, size - got))[:size]
+        safe = "".join(c for c in name if c.isalnum() or c in "._-") or "file"
+        path = os.path.join(outdir, safe)
+        miss = write_file(path, data, 0)
+        print(f"file         : {safe}, {len(data)} bytes"
+              f"{' (size field not captured)' if size is None else ''}, "
+              f"{100 * (1 - miss / max(1, len(data))):.1f}% recovered, "
+              f"dated {dos_time(p[8:12])}")
+        # WDR .VDB container: 12-byte record header (length first), then a VOC
+        # file whose samples start 42 bytes in. Preview the first record only.
+        magic = list(zip(data[12:31], b"Creative Voice File"))
+        if len(data) > 1000 and None not in data[:4] and \
+                all(v in (None, m) for v, m in magic) and \
+                any(v is not None for v, _ in magic):
+            end = 12 + int.from_bytes(bytes(data[:4]), "little") - 1
+            write_preview(path + "_preview.wav", data[54:end], rate)
+        num, wrote = n, True
+    if not wrote:
+        data = []
+        for n in range(first, last + 1):
+            data += blocks[n][1] if n in blocks else [None] * 255
+        path = os.path.join(outdir, f"fragment_LBN{first & 255:02X}-"
+                                    f"{last & 255:02X}.bin")
+        miss = write_file(path, data, 0x80)
+        print(f"fragment     : no start-of-file block in this clip; wrote "
+              f"{len(data)} payload bytes to {path} "
+              f"({100 * (1 - miss / len(data)):.1f}% recovered)")
+        write_preview(path + "_preview.wav", data, rate)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Recover VideoDat blocks from a deinterlaced capture.")
+    ap.add_argument("input")
+    ap.add_argument("-o", "--outdir", default="videodat_out")
+    ap.add_argument("--lines", default="0,2", help="the two data lines, each a row or a weighted mix of "
+                         "rows such as 2+3*0.8-1*0.15")
+    ap.add_argument("--bit-width", type=float, default=8.02)
+    ap.add_argument("--phase", type=float, default=35.0)
+    ap.add_argument("--adr", type=lambda v: int(v, 16),
+                    help="data channel address in hex (default: detect)")
+    ap.add_argument("--rate", type=int, default=11025,
+                    help="sample rate of the audio previews")
+    args = ap.parse_args(argv)
+
+    dims = probe_dimensions(args.input)
+    if dims is None:
+        ap.error("cannot probe input")
+    mixes = [parse_mix(v) for v in args.lines.split(",")]
+    if len(mixes) != 2 or not all(mixes):
+        ap.error("--lines needs exactly two lines")
+    frames = list(read_lines(args.input, dims[0], mixes, args.phase,
+                             args.bit_width))
+    os.makedirs(args.outdir, exist_ok=True)
+
+    bad = sum(v is None for f in frames for v in f[::10])
+    print(f"frames       : {len(frames)}, unreadable lines: {bad}"
+          f" of {2 * len(frames)}")
+    global DATA_ADR
+    DATA_ADR = args.adr if args.adr is not None else detect_adr(frames)
+    print(f"data channel : address {DATA_ADR:02X}")
+    tl = Timeline(frames)
+    fit = tl.fit_periodic_drops(probe_fps(args.input))
+    if fit:
+        print(f"frame drops  : one every {fit[0]:.3f} frames "
+              f"({fit[2]} of {fit[3]} observed drops fit)")
+    stats = collections.Counter()
+    merger = Merger()
+    asm = Assembler(tl, stats)
+    for block in asm.bodies(asm.run()):
+        merger.add(*block)
+    blocks = finish(merger, stats)
+    states = collections.Counter(b[2] for b in blocks.values())
+    print(f"headers      : {len(tl.anchors)}")
+    print(f"blocks       : {len(blocks)}  " +
+          ", ".join(f"{k}={v}" for k, v in sorted(states.items())))
+    print(f"copy check   : {stats['overlap']} bytes received more than once, "
+          f"{stats['conflicts']} disagree (in {stats['suspect']} blocks)")
+    print(f"tracking     : {stats['moved']} frame moves, "
+          f"{stats['collisions']} frames without a place, "
+          f"{stats['renumbered']} renumbered, {stats['breaks']} breaks")
+    write_outputs(blocks, args.outdir, args.rate)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
