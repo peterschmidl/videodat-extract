@@ -5,7 +5,7 @@ A standalone fork of the **VideoDat** decoder from
 Windows/BT848 capture application into a small, dependency-light Python tool.
 
 VideoDat was an analog datacasting system that embedded binary data into the
-**vertical blanking interval (VBI lines 17/18)** of a PAL TV signal — used,
+**vertical blanking interval (VBI lines 17/18)** of a PAL TV signal, used,
 among others, by the **WDR Computerclub** to broadcast software and files.
 This tool takes a VBI-preserving video capture and recovers that data.
 
@@ -101,7 +101,7 @@ capture's actual pixels-per-line and the row index of the VBI lines.
 | `--lines 17,18` | frame row indices carrying VideoDat |
 | `--bit-width` | samples per bit (the sampling step) |
 | `--phase` | fixed position of the first start bit (skips the signal search) |
-| `--auto-threshold` | per-line AGC threshold — recommended for real captures |
+| `--auto-threshold` | per-line AGC threshold (recommended for real captures) |
 | `--start-level` / `--bit-level` | signal-start and bit-decision luma levels |
 | `--no-invert` | disable the NRZ inversion (final XOR 0xFF) |
 | `--raw-input --width W --height H` | input is a raw gray8 stream |
@@ -169,14 +169,14 @@ fields intact**, i.e. interlaced and at the original 25 fps.
 
 ## Files
 
-- `slicer.py` — sample-level front-end (`VBI_decode_line`, `VBI_VDatScan`,
+- `slicer.py`: sample-level front-end (`VBI_decode_line`, `VBI_VDatScan`,
   `VBI_AGC`); the geometry-dependent half, tunable via `SliceParams`.
-- `decode.py` — byte-level block decoder + file reconstruction
+- `decode.py`: byte-level block decoder + file reconstruction
   (`Work_VideoDat`, `Blockaustausch`, `DecodeBlockz`, …); a faithful port.
-- `main.py` — CLI, ffmpeg frame reader, dual output.
-- `recover.py` — gap-aware decoder for deinterlaced / frame-converted captures.
-- `tune.py` — estimates row, bit width and phase from the picture.
-- `selftest.py` — round-trip test of `main.py` with a generated signal.
+- `main.py`: CLI, ffmpeg frame reader, dual output.
+- `recover.py`: gap-aware decoder for deinterlaced / frame-converted captures.
+- `tune.py`: estimates row, bit width and phase from the picture.
+- `selftest.py`: round-trip test of `main.py` with a generated signal.
 
 ## Provenance
 
