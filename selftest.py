@@ -8,14 +8,20 @@ so a successful round trip exercises both halves of the pipeline.
 
 A second test makes an artificial deinterlaced recording and checks recover.py
 with and without --estimate. It needs ffmpeg, and numpy for --estimate.
+
+A third test packs a small database and checks extract_vdb.py with an intact
+and a damaged copy of it. It needs numpy.
 """
 import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import wave
+import zlib
 
 from slicer import DEFAULT_BIT_WIDTH
 
@@ -231,6 +237,197 @@ def main():
     print("\nSELFTEST PASSED:", produced, len(got), "bytes match")
 
 
+def pack_row(row):
+    """One pixel row in the run-length code of the pictures."""
+    row = bytes(255 - v for v in row)
+    out, plain, i = b"", b"", 0
+
+    def flush():
+        nonlocal out, plain
+        while plain:
+            out += bytes([0x80, len(plain[:255])]) + plain[:255]
+            plain = plain[255:]
+
+    while i < len(row):
+        run = 1
+        while i + run < len(row) and row[i + run] == row[i]:
+            run += 1
+        pair = row[i:i + 2]
+        pairs = 1
+        while row[i + 2 * pairs:i + 2 * pairs + 2] == pair:
+            pairs += 1
+        if row[i] in (0, 255) and run > 2:
+            flush()
+            run = min(run, 127 if row[i] == 0 else 126)
+            out += bytes([run if row[i] == 0 else 0x80 + run])
+            i += run
+        elif pairs > 3:
+            flush()
+            pairs = min(pairs, 255)
+            out += bytes([0, pairs]) + pair
+            i += 2 * pairs
+        else:
+            plain += row[i:i + 1]
+            i += 1
+    flush()
+    return out
+
+
+def pack_picture(pixels, planes, palette=b""):
+    """pixels: rows of colour numbers -> picture record."""
+    width, height = len(pixels[0]), len(pixels)
+    out, before, again = b"", None, 0
+    packed = []
+    for row in pixels:
+        if planes == 255:
+            row = bytes(row) + b"\xFF" * (width % 2)
+        else:
+            padded = list(row) + [0] * (-width % 8)
+            row = bytes(sum((padded[x + b] >> p & 1) << 7 - b
+                            for b in range(8))
+                        for p in range(planes)
+                        for x in range(0, len(padded), 8))
+        packed.append(row)
+    for k, row in enumerate(packed):
+        if row == before:
+            continue
+        before, again = row, 0
+        while k + again + 1 < height and packed[k + again + 1] == row:
+            again += 1
+        out += (bytes([0, 0, 255, again]) if again else b"") + pack_row(row)
+    head = b"VDPC" + bytes([1, planes]) + struct.pack("<HH", width, height)
+    if planes == 255:
+        head += struct.pack("<HH", 16, 240) + palette
+    return head + out
+
+
+def make_database():
+    """A magazine with one page: text, two pictures, sound and their index."""
+    rnd = random.Random(3)
+    palette = bytes(v >> 2 for c in range(16, 256)
+                    for v in (c, 255 - c, c * 7 & 255))
+    photo = [[16 + (x * 2 + y + rnd.randrange(9)) % 230 for x in range(121)]
+             for y in range(90)]
+    drawing = [[(x // 9 + y // 7) % 16 if 20 < y < 50 else 15
+                for x in range(100)] for y in range(60)]
+    text = "Gr\u00fc\u00dfe aus K\u00f6ln\n" + "\n".join(
+        f"Zeile {i} mit etwas Text darin" for i in range(20))
+    samples = bytes(128 + (i % 50) for i in range(3000))
+    sound = (b"Creative Voice File\x1A\x1A\0\x14\x01\x1F\x11\x09"
+             + (len(samples) + 12).to_bytes(3, "little")
+             + struct.pack("<IBBHI", 11025, 8, 1, 0, 0) + samples + b"\0")
+
+    strings = b"weiter\0\0"
+    tree = b""
+    for follow, child, kind, spec, box in (
+            (-257, 1, 0x14, b"\0\1\x17\x85", (7, 7, 626, 424)),
+            (2, -1, 0x1A, struct.pack("<H", 2) + struct.pack(">H", 16 + 36),
+             (538, 401, 88, 23)),
+            (3, -1, 0x26, struct.pack("<HH", 3, 0), (6, 4, 273, 390)),
+            (0, -1, 0x2A, struct.pack("<H", 4) + b"\xFF\xFF",
+             (290, 6, 121, 90))):
+        tree += struct.pack(">hhhHHH", follow, child, child, kind, 0, 0)
+        tree += spec + struct.pack("<hhhh", *box)
+    page = (b"VR" + struct.pack("<H", 16 + len(strings)) + bytes(12)
+            + strings + tree)
+
+    records = [(6, 0, sound), (2, 0x01000000, page),
+               (3, 0x01400000, text.replace("\n", "\r").encode("cp437")),
+               (4, 0, pack_picture(photo, 255, palette)),
+               (5, 0, pack_picture(drawing, 4)),
+               (1, 0x00100000, struct.pack("<II", 1, 2))]
+    data, offsets = b"", {}
+    for number, flags, content in records:
+        offsets[number] = len(data)
+        data += struct.pack("<IHHI", len(content), 0, number, flags) + content
+        data += bytes(-len(data) % 16)
+    index = b"GS\x01" + b"".join(offsets[n].to_bytes(3, "little")
+                                 for n in range(1, 7))
+    return data, index, offsets, photo, drawing, text, samples
+
+
+def read_png(path):
+    """Rows of palette numbers of an uncompressed-filter PNG."""
+    data = open(path, "rb").read()
+    width, height = struct.unpack(">II", data[16:24])
+    at, body = 8, b""
+    while at < len(data):
+        size = int.from_bytes(data[at:at + 4], "big")
+        if data[at + 4:at + 8] == b"IDAT":
+            body += data[at + 8:at + 8 + size]
+        at += size + 12
+    raw = zlib.decompress(body)
+    return [list(raw[y * (width + 1) + 1:(y + 1) * (width + 1)])
+            for y in range(height)]
+
+
+def test_database():
+    try:
+        import numpy                                            # noqa: F401
+    except ImportError:
+        print("extract_vdb.py test skipped: numpy not found")
+        return
+    data, index, offsets, photo, drawing, text, samples = make_database()
+    tmp = tempfile.mkdtemp(prefix="vdat_")
+
+    def run(name, content, missing=(), estimated=()):
+        folder = os.path.join(tmp, name)
+        os.makedirs(folder)
+        path = os.path.join(folder, "TEST.VDB")
+        with open(path, "wb") as f:
+            f.write(content)
+        with open(os.path.join(folder, "TEST.IDX"), "wb") as f:
+            f.write(index)
+        for ending, lines in ((".missing.txt", missing),
+                              (".estimated.txt", estimated)):
+            if lines:
+                with open(path + ending, "w") as f:
+                    f.write("\n".join(lines) + "\n")
+        subprocess.run([sys.executable, "extract_vdb.py", path], check=True)
+        out = os.path.join(folder, "TEST")
+        with open(os.path.join(out, "texts", "003.txt"),
+                  encoding="utf-8") as f:
+            words = f.read()
+        with open(os.path.join(out, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        return (read_png(os.path.join(out, "pictures", "004.png")),
+                read_png(os.path.join(out, "pictures", "005.png")),
+                words, page, os.path.join(out, "sounds", "006.wav"))
+
+    a, b, words, page, sound = run("intact", data)
+    assert a == photo and b == drawing and words == text + "\n"
+    assert 'href="#page-2"' in page and "pictures/004.png" in page
+    with wave.open(sound) as f:
+        assert f.getframerate() == 11025
+        assert f.readframes(f.getnframes()) == samples
+
+    # Losses like those of a deinterlaced recording. The first byte of the
+    # photo's width is lost as well.
+    rnd = random.Random(4)
+    broken, missing, estimated = bytearray(data), [], []
+    at = offsets[4] + 12 + 6
+    broken[at] = 0
+    missing.append(f"{at}-{at}")
+    for at in range(offsets[2] + 400, len(data) - 300, 190):
+        if -100 < at - offsets[4] < 800:      # header and colour table
+            continue
+        broken[at:at + 8] = bytes(8)
+        missing.append(f"{at}-{at + 7}")
+        for i in range(at + 60, at + 80):
+            if rnd.random() < 0.1:
+                broken[i] = rnd.randrange(256)
+        estimated.append(f"{at + 60}-{at + 79} estimated 90%")
+    a, b, words, _, _ = run("damaged", bytes(broken), missing, estimated)
+    assert len(a) == 90 and len(a[0]) == 121, "wrong size"
+    share = [sum(v == w for r, q in zip(got, want) for v, w in zip(r, q))
+             / len(want) / len(want[0])
+             for got, want in ((a, photo), (b, drawing))]
+    print("damaged copy: {:.0%} and {:.0%} of the pixels right".format(*share))
+    assert share[0] > 0.85 and share[1] > 0.85 and "\u00b7" in words
+    print("SELFTEST PASSED: extract_vdb.py with intact and damaged database")
+
+
 if __name__ == "__main__":
     main()
     test_recover()
+    test_database()

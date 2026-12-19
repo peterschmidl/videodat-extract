@@ -1,0 +1,1116 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Peter Schmidl
+"""
+Unpacks a VideoDat database (.VDB): pages, texts, pictures and sounds.
+
+A .VDB is an electronic magazine. The tool writes its contents as ordinary
+files and rebuilds the magazine as index.html, with working buttons.
+
+Files recovered from a video have gaps and wrong bytes. If the lists written by
+recover.py (.missing.txt, .estimated.txt) are next to the .VDB, they are used to
+repair the structure: a damaged length or control byte is replaced by the value
+that makes the rest of the file fit. Pixels that were never received are copied
+from the row above.
+
+    python extract_vdb.py out/WDRCC-03.VDB -o magazine
+
+The record and page layout and the colour numbers follow the description in
+vdb_extract.py of https://github.com/itewreed/channel-videodat-decoder; the code
+was written separately. The 256-colour pictures are not described there.
+
+File layout (numbers little endian unless noted):
+  records on 16-byte boundaries: u32 length, u16 0, u16 number, u32 flags, data
+  .IDX: 'GS' 01, then the offset of record 1, 2, 3 ... with 3 bytes each
+"""
+import argparse
+import collections
+import html
+import multiprocessing
+import os
+import re
+import struct
+import sys
+import wave
+import zlib
+
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("error: extract_vdb.py needs numpy (python -m pip install numpy)")
+
+SCREEN = 640, 480
+KINDS = {0x000: "", 0x001: "list", 0x010: "page", 0x014: "text",
+         0x020: "program", 0x040: "document"}
+DELETED = 0x800                 # flag of records that were replaced
+MAGIC = {"": [b"VDPC", b"Creative Voice File", b"CTMF"],
+         "page": [b"VR", b"VT"], "document": [b"DT"]}
+EGA = [(0, 0, 0), (0, 0, 170), (0, 170, 0), (0, 170, 170), (170, 0, 0),
+       (170, 0, 170), (170, 85, 0), (170, 170, 170), (85, 85, 85),
+       (85, 85, 255), (85, 255, 85), (85, 255, 255), (255, 85, 85),
+       (255, 85, 255), (255, 255, 85), (255, 255, 255)]
+# colour numbers of page objects (GEM) -> EGA
+GEM = [15, 0, 4, 2, 1, 3, 6, 11, 7, 8, 12, 10, 9, 5, 14, 13]
+
+
+class Source:
+    """File content plus the certainty (0..1) of every byte."""
+
+    def __init__(self, path):
+        with open(path, "rb") as f:
+            self.data = f.read()
+        self.sure = np.ones(len(self.data))
+        for a, b, label, percent in self.ranges(path + ".estimated.txt"):
+            if label == "estimated":
+                self.sure[a:b] = min(0.995, max(0.3, percent / 100))
+        for a, b, _, _ in self.ranges(path + ".missing.txt"):
+            self.sure[a:b] = 0
+
+    @staticmethod
+    def ranges(path):
+        if not os.path.exists(path):
+            return
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"(\d+)-(\d+)(?: (\w+))?(?: (\d+)%)?", line)
+                if m:
+                    yield (int(m[1]), int(m[2]) + 1, m[3] or "",
+                           int(m[4] or 100))
+
+    def part(self, start, end):
+        return self.data[start:end], self.sure[start:end]
+
+
+def byte_cost(sure, seen, value):
+    """Penalty (negative log likelihood) if the true byte is `value`."""
+    if sure == 0:
+        return 0.0
+    if seen == value:
+        return -np.log(sure)
+    return 9.0 if sure == 1 else -np.log((1 - sure) / 255)
+
+
+# ----------------------------------------------------------------- records
+
+class Record:
+    def __init__(self, offset, length, number, flags, src, number_sure):
+        self.offset, self.number, self.flags = offset, number, flags
+        self.deleted = bool(flags >> 20 & DELETED)
+        self.number_sure = number_sure
+        self.data, self.sure = src.part(offset + 12, offset + 12 + length)
+        self.kind = self.find_kind()
+
+    def find_kind(self):
+        def starts(text):
+            pairs = [(a == b, s) for a, b, s in
+                     zip(self.data, text, self.sure) if s > 0]
+            return len(self.data) >= len(text) and len(pairs) > 1 and \
+                all(hit or s < 1 for hit, s in pairs) and \
+                sum(hit for hit, _ in pairs) > len(pairs) / 2
+        for magic, kind in ((b"VDPC", "picture"), (b"CTMF", "music"),
+                            (b"Creative Voice File", "sound")):
+            if starts(magic):
+                return kind
+        kind = KINDS.get(self.flags >> 20 & ~DELETED, "")
+        if kind in ("page", "text"):
+            page = starts(b"VR") or starts(b"VT") or \
+                sum(o["good"] for o in Page(self).objects) > 1
+            kind = "page" if page else "text"
+        return kind or "unknown"
+
+
+def repair_numbers(records):
+    """Pages and the other records are each numbered in file order, so an
+    unreadable number follows from its neighbours."""
+    for pages in True, False:
+        row = [r for r in records if (r.kind in ("page", "list")) == pages
+               and not r.deleted and r.kind != "unknown"]
+        known = [i for i, r in enumerate(row) if r.number_sure]
+        for a, b in zip(known, known[1:]):
+            if row[b].number - row[a].number == b - a:
+                for i in range(a + 1, b):
+                    row[i].number = row[a].number + i - a
+
+
+def read_index(path, data):
+    """{offset: record number} of the entries that were read well or are
+    confirmed by the database itself."""
+    src = Source(path)
+    if src.data[:2] != b"GS":
+        return {}
+    index = {}
+    for k, i in enumerate(range(3, len(src.data) - 2, 3)):
+        offset = int.from_bytes(src.data[i:i + 3], "little")
+        if offset % 16 == 0 and offset + 12 < len(data) and (
+                src.sure[i:i + 3].min() >= 0.9
+                or data[offset + 4:offset + 8] == struct.pack("<HH", 0, k + 1)):
+            index[offset] = k + 1
+    return index
+
+
+def find_records(src, index):
+    """Cut the file into records.
+
+    The chain has to run through the whole file: the length of each record
+    leads to the next header. Damaged headers are repaired by choosing the
+    chain that contradicts the fewest bytes. A record whose header is beyond
+    repair is skipped."""
+    data, sure = src.data, src.sure
+    end = len(data)
+
+    def differs(at, want):
+        if at + len(want) > end:
+            return 99.0
+        return sum(byte_cost(sure[at + i], data[at + i], v)
+                   for i, v in enumerate(want))
+
+    chain = {end: (0.0, None, 0, 0, 0)}
+    starts, totals = [end], [0.0]
+    for o in range((end - 13) // 16 * 16, -1, -16):
+        if any(sure[o + i] == 1 and data[o + i] for i in (4, 5, 8, 9)) \
+                and o not in index:
+            continue
+        cost = differs(o + 4, b"\0\0") + differs(o + 8, b"\0\0")
+        cost -= (sure[o + 4:o + 12] == 1).sum() / 2
+        if not sure[o + 4:o + 12].any():
+            cost += 6               # nothing speaks for a record here
+        best = 99.0, 0
+        for kind, name in KINDS.items():
+            # contents of an unexpected type are possible, but rare
+            known = MAGIC.get(name, [b""])
+            if name == "program" or name == "list" and data[o + 6] != 1:
+                known = []
+            content = min([10.0] + [differs(o + 12, m) for m in known])
+            for extra in 0, DELETED:
+                flags = (kind | extra) << 20
+                best = min(best, (content + differs(
+                    o + 10, (flags >> 16).to_bytes(2, "little")), flags))
+        cost, flags = cost + best[0], best[1]
+        number = int.from_bytes(data[o + 6:o + 8], "little")
+        if o in index:
+            number = index[o]
+            cost -= 20
+        if cost > 15:
+            continue
+
+        # the record ends in front of one of the known starts ...
+        nexts, total = np.array(starts), np.array(totals)
+        n = np.maximum(0, nexts[:, None] - o - 12 - np.arange(16))
+        fit = total + sum(
+            np.array([byte_cost(sure[o + i], data[o + i], v)
+                      * (3 if sure[o + i] == 1 else 1)
+                      for v in range(256)])[n >> 8 * i & 255]
+            for i in range(4)).T
+        k, j = np.unravel_index(fit.T.argmin(), n.shape)
+        best = fit[j, k], starts[k], int(n[k, j])
+        # ... or is followed by something unreadable
+        read = int.from_bytes(data[o:o + 4], "little")
+        later = np.where(nexts > o + 12 + read, total + 15, np.inf)
+        if sure[o:o + 4].min() > 0 and later.min() < best[0]:
+            best = later.min(), starts[int(later.argmin())], read
+        chain[o] = best[0] + cost, best[1], best[2], number, flags
+        starts.append(o)
+        totals.append(best[0] + cost)
+    if 0 not in chain or len(chain) < 3:
+        sys.exit("error: this does not look like a VideoDat database")
+    out, o = [], 0
+    while o != end:
+        _, following, n, number, flags = chain[o]
+        out.append(Record(o, min(n, end - o - 12), number, flags, src,
+                          o in index or sure[o + 6:o + 8].min() > 0.95))
+        o = following
+    repair_numbers(out)
+    return out
+
+
+# ---------------------------------------------------------------- pictures
+#
+# 'VDPC', version 1, planes (4 = 16 colours, 255 = 256 colours), u16 width,
+# u16 height; with 256 colours u16 first entry, u16 count and the palette
+# (3 bytes of 6 bits per colour) follow. Then the pixel rows, inverted and
+# packed. A new row always starts with a new token:
+#   00 00 FF k    the next row appears k + 1 times
+#   00 n a b      n times the two bytes a b
+#   80 n ...      n bytes as they are
+#   01..7F        that many bytes 00
+#   81..FE        (value - 80) bytes FF
+# A literal, zero or FF run is only followed by another one of its kind in the
+# same row if it has the maximum length.
+
+LITERAL, PATTERN, ZEROS, ONES, REPEAT, LOST = range(6)
+BEAM = 18.0                     # how much worse than the best is still tried
+GIVE_UP = 14.0                  # penalty for declaring a row unreadable
+SPAN = 262                      # more than the longest token
+FULL = {LITERAL: 255, ZEROS: 127, ONES: 126}
+
+
+class Unpacker:
+    """Finds the most likely sequence of tokens in damaged data.
+
+    State: position in the data, column in the pixel row and the kind of run
+    that must not follow (slot = width * kind + column). Where a control
+    byte is uncertain, all its values are tried. Only sequences in which every
+    row ends exactly at the picture's edge survive. Penalties are relative to
+    taking every byte for a pixel, so they can be compared between positions."""
+
+    def __init__(self, data, sure, width):
+        self.raw = np.frombuffer(data, np.uint8)
+        self.sure, self.width, self.size = sure, width, len(data)
+        seen = np.bincount(self.raw[sure > 0.9], minlength=256) + 0.5
+        likely = sure * (seen / seen.sum())[self.raw] + (1 - sure) / 256
+        self.pixel = np.where(sure > 0, -np.log(likely), 0)
+        self.kinds = -np.log([0.45, 0.35, 0.08, 0.08, 0.03])
+        usual = 1 / (np.arange(256) + 2.0)
+        self.ends = 0.2
+        self.set_counts(np.tile(usual / usual.sum(), (5, 1)))
+
+    def set_counts(self, p):
+        """A token either fills the row exactly or has one of the counts that
+        still fit. fits[kind][room] is the share of counts that do."""
+        self.counts = -np.log(p)
+        room = np.minimum(np.arange(self.width + 1), 255)
+        self.fits = np.cumsum(p, axis=1)[:, room]
+        self.fits[PATTERN] = self.fits[PATTERN][
+            np.arange(self.width + 1) // 2]
+        self.fits[REPEAT] = 1
+
+    def learn(self, tokens):
+        """Take over how often the undamaged part uses each token."""
+        kinds, counts = np.full(5, 2.0), np.full((5, 256), 0.02)
+        ends = total = 1
+        x = 0
+        for at, kind, n in tokens:
+            x = 0 if kind == LOST else \
+                x + n * (kind != REPEAT) * (1 + (kind == PATTERN))
+            if kind != LOST and self.sure[at:at + 2].min() == 1:
+                kinds[kind] += 1
+                if x != self.width:
+                    counts[kind][n] += 1
+                ends += x == self.width
+                total += kind != REPEAT
+            x %= self.width
+        self.kinds = -np.log(kinds / kinds.sum())
+        self.ends = min(0.9, ends / total)
+        self.set_counts(counts / counts.sum(1, keepdims=True))
+
+    def option(self, at, value):
+        """Penalty for the control byte at `at` being `value` (or an array)."""
+        s = self.sure[at]
+        if s == 0:
+            return np.zeros(np.shape(value))
+        return np.where(np.equal(value, self.raw[at]), -np.log(s),
+                        40.0 if s == 1 else -np.log(max(1e-9, 1 - s) / 255)) \
+            - self.pixel[at]
+
+    def run(self):
+        """Return (penalty, tokens as (position, kind, count))."""
+        size, w = self.size, self.width
+        lost = 4 * w            # extra slot: unreadable, until a new row
+        cost = np.full((SPAN, lost + 1), np.inf)    # positions modulo SPAN
+        back = np.zeros((SPAN, lost + 1), np.int64)     # position, slot, token
+        group = {LITERAL: 1, ZEROS: 2, ONES: 3}
+        kept = {}
+        cost[0, 0] = best = 0.0
+        numbers = np.arange(256)
+        raw, sure = self.raw, self.sure
+
+        def offer(to, adv, price, kind, n):
+            """Reach new states from all columns of the current position; the
+            arguments may be arrays (one entry per count)."""
+            price = np.atleast_1d(price)
+            ok = np.flatnonzero(price - (self.counts[kind][n] if
+                                         kind != REPEAT else 0)
+                                + low <= best + BEAM)
+            if not len(ok):
+                return
+            price = price[ok]
+            to, adv, n = (np.broadcast_to(v, (len(ok),)) if np.ndim(v) == 0
+                          else v[ok] for v in (to, adv, n))
+            use = np.flatnonzero(held != group.get(kind, 9))
+            if kind == REPEAT:
+                use = use[cols[use] == 0]
+            x = cols[use, None] % w
+            c = frm[use, None] + price
+            if kind != REPEAT:
+                c = c - self.counts[kind][n] - np.log(
+                    np.exp(-self.counts[kind][n]) * (1 - self.ends)
+                    / self.fits[kind][w - x] + self.ends * (x + adv == w))
+            x = x + adv
+            i, j = np.nonzero((c <= best + BEAM) & (x <= w))
+            if not len(i):
+                return
+            c, x, r = c[i, j], x[i, j], to[j] % SPAN
+            if kind in FULL:
+                x = np.where((x < w) & (n[j] < FULL[kind]),
+                             x + w * group[kind], np.where(x == w, 0, x))
+            else:
+                x[x == w] = 0
+            good = np.flatnonzero(c < cost[r, x])
+            # several offers for one state: the cheapest has to win
+            good = good[np.argsort(-c[good], kind="stable")]
+            r, x, i, j = r[good], x[good], use[i[good]], j[good]
+            cost[r, x] = c[good]
+            back[r, x] = here << 32 | cols[i] << 12 | kind << 8 | n[j]
+
+        for here in range(size):
+            row = cost[here % SPAN]
+            if here % 8 == 0:
+                best = cost.min()
+            stuck = row[lost]
+            row[lost] = np.inf
+            cols = np.flatnonzero(row <= best + BEAM)
+            frm, held = row[cols], cols // w
+            kept[here] = cols, back[here % SPAN][cols], back[here % SPAN, lost]
+            row[:] = np.inf
+            after = (here + 1) % SPAN
+            if stuck < np.inf:
+                cost[after, lost] = stuck + 0.2
+                back[after, lost] = here << 32 | lost << 12 | LOST << 8
+                if stuck + 2 < min(cost[after, 0], best + BEAM):
+                    cost[after, 0] = stuck + 2
+                    back[after, 0] = here << 32 | lost << 12 | LOST << 8
+            if not len(cols):
+                continue
+            k = int(frm.argmin())
+            low = frm[k]
+            if low + GIVE_UP < cost[after, lost]:
+                cost[after, lost] = low + GIVE_UP
+                back[after, lost] = here << 32 | int(cols[k]) << 12 | LOST << 8
+
+            first, certain = int(raw[here]), sure[here] == 1
+            if here + 1 < size:
+                fixed = sure[here + 1] == 1
+                values = raw[here + 1:here + 2].astype(int) if fixed \
+                    else numbers
+                n = values[(values > 0) & (values <= w)
+                           & (here + 2 + values <= size)]
+                if (not certain or first == 0x80) and len(n):
+                    offer(here + 2 + n, n,
+                          self.option(here, 0x80) + self.kinds[LITERAL]
+                          + self.option(here + 1, n) + self.counts[LITERAL][n],
+                          LITERAL, n)
+                n = values[(values > 0) & (values <= w // 2)]
+                if (not certain or first == 0) and here + 4 <= size:
+                    if len(n):
+                        offer(here + 4, 2 * n, self.option(here, 0)
+                              + self.kinds[PATTERN] + self.option(here + 1, n)
+                              + self.counts[PATTERN][n], PATTERN, n)
+                    if cols[0] == 0 and (not fixed or values[0] == 0) and \
+                            (sure[here + 2] < 1 or raw[here + 2] == 255):
+                        each = self.option(here + 3, numbers) \
+                            + self.counts[REPEAT]
+                        n = int(each.argmin())
+                        offer(here + 4, 0, self.option(here, 0)
+                              + self.option(here + 1, 0)
+                              + self.option(here + 2, 255)
+                              + self.kinds[REPEAT] + each[n], REPEAT, n)
+            for kind, base in (ZEROS, 0), (ONES, 0x80):
+                if certain:
+                    if 0 < first - base < 0x80 and first < 255:
+                        n = first - base
+                        offer(here + 1, n, self.kinds[kind] - self.pixel[here]
+                              + self.counts[kind][n], kind, n)
+                else:
+                    n = numbers[1:min(w, 127 - (base > 0)) + 1]
+                    offer(here + 1, n, self.option(here, n + base)
+                          + self.kinds[kind] + self.counts[kind][n], kind, n)
+
+        last = cost[size % SPAN]
+        x = 0 if last[0] <= last[lost] + GIVE_UP else lost
+        total, code = float(last[x]), int(back[size % SPAN, x])
+        tokens = []
+        while True:
+            at, x = code >> 32, code >> 12 & 0xFFFFF
+            tokens.append((at, code >> 8 & 15, code & 255))
+            if at == 0:
+                return total, tokens[::-1]
+            cols, backs, stuck = kept[at]
+            code = int(stuck if x == lost
+                       else backs[np.searchsorted(cols, x)])
+
+
+class Picture:
+    """Pixels as palette numbers, plus the certainty of each."""
+
+    def __init__(self, record, hints=()):
+        d, sure = record.data, record.sure
+        if len(d) < 16:
+            raise ValueError("too short")
+
+        def pick(at, values):
+            return min(values, key=lambda v: byte_cost(sure[at], d[at], v))
+
+        def number(at, default, low=1, high=2048):
+            v = int.from_bytes(d[at:at + 2], "little")
+            good = sure[at:at + 2].min() > 0.8 and low <= v <= high
+            return v if good else default
+
+        self.version = pick(4, (1, 0))
+        self.planes = pick(5, (255, 4, 1))
+        start, self.palette = 10, EGA
+        if self.planes == 1:
+            self.palette = [(255, 255, 255), (0, 0, 0)]
+        if self.planes == 255:
+            first, count = number(10, 16, 0, 255), number(12, 240, 1, 256)
+            start = 14 + 3 * count
+            raw = [(v & 63) * 255 // 63 for v in d[14:start]]
+            self.palette = [(0, 0, 0)] * first + list(
+                zip(raw[0::3], raw[1::3], raw[2::3]))
+            self.palette = (self.palette + [(0, 0, 0)] * 256)[:256]
+        self.body, self.sure = d[start:], sure[start:]
+
+        # width and height as read or as the pages say
+        def fits(at, value):
+            return sum(40 if sure[at + i] == 1 and d[at + i] != v
+                       else byte_cost(sure[at + i], d[at + i], v)
+                       for i, v in enumerate(value.to_bytes(2, "little")))
+
+        self.height = min([number(8, 0)] + [h for _, h in hints],
+                          key=lambda h: fits(8, h) + 9 * (h == 0)) or None
+        widths = {w: fits(6, w) - 8 * (w in [h[0] for h in hints])
+                  for w in range(8, SCREEN[0] + 1)}
+        self.width = min(widths, key=widths.get)
+        self.padded = True
+        if self.version == 0:
+            return self.unpack_pcx()
+        likely = [w for w in widths if widths[w] < widths[self.width] + 12]
+        if len(likely) > 1:
+            self.width = self.guess_width(likely, widths)
+        elif self.planes == 255 and self.width % 2:
+            self.width = self.guess_width(likely, widths)
+        size = self.row_size(self.width)
+        unpacker = Unpacker(self.body, self.sure, size)
+        if self.sure.min(initial=1) < 1:
+            sample = Unpacker(*self.stretch(8000), size)
+            for _ in range(2):
+                sample.learn(sample.run()[1])
+            unpacker.kinds, unpacker.ends = sample.kinds, sample.ends
+            unpacker.counts, unpacker.fits = sample.counts, sample.fits
+        self.assemble(unpacker.run()[1])
+
+    def row_size(self, width):
+        if self.planes == 255:      # usually an even number of bytes
+            return (width + self.padded) // 2 * 2 if self.padded else width
+        return (width + 7) // 8 * self.planes
+
+    def guess_width(self, likely, penalty):
+        """The right width is the one at which the rows come out even."""
+        sizes = {}
+        for self.padded in (True, False) if self.planes == 255 else (True,):
+            for w in likely:
+                size, p = self.row_size(w), penalty[w] + 4 * (not self.padded)
+                if size not in sizes or p < sizes[size][0]:
+                    sizes[size] = p, w, self.padded
+
+        def cost(size, length, learn=False):
+            unpacker = Unpacker(*self.stretch(length), size)
+            total, tokens = unpacker.run()
+            if learn:
+                unpacker.learn(tokens)
+                total, _ = unpacker.run()
+            return total + sizes[size][0]
+
+        order = sorted(sizes, key=lambda size: sizes[size][0])
+        if len(order) > 20 and sizes[order[1]][0] > sizes[order[0]][0] + 3:
+            # The width as read is right if it stands out from a few others.
+            others = order[1::len(order) // 8]
+            if cost(order[0], 1500) + 10 < min(cost(size, 1500)
+                                               for size in others):
+                order = order[:1]
+        if len(order) > 4:
+            order = order[:1] + sorted(
+                order[1:], key=lambda size: cost(size, 700))[:3]
+        if len(order) > 1:
+            order = [min(order, key=lambda size: cost(size, 8000, True))]
+        _, width, self.padded = sizes[order[0]]
+        return width
+
+    def stretch(self, length):
+        """The part of the pixel data with the fewest gaps."""
+        length = min(length, len(self.body))
+        good = np.concatenate([[0], np.cumsum(self.sure == 1)])
+        at = int((good[length:] - good[:len(good) - length]).argmax())
+        return self.body[at:at + length], self.sure[at:at + length]
+
+    def assemble(self, tokens):
+        size, body = self.row_size(self.width), self.body
+        rows, row, trust, repeat = [], [], [], 1
+
+        def lost(count):
+            if rows and rows[-1][0] is None:
+                rows[-1][1] += count
+            else:
+                rows.append([None, count])
+
+        for at, kind, n in tokens:
+            if kind == LOST:
+                if row:
+                    row, trust = [], []
+                lost(1)
+                continue
+            if kind == REPEAT:
+                repeat = n + 1
+                continue
+            if kind == LITERAL:
+                row += body[at + 2:at + 2 + n]
+                trust += list(self.sure[at + 2:at + 2 + n])
+            elif kind == PATTERN:
+                row += body[at + 2:at + 4] * n
+                trust += list(self.sure[at + 2:at + 4]) * n
+            else:
+                row += [0 if kind == ZEROS else 255] * n
+                trust += [self.sure[at]] * n
+            if len(row) >= size:
+                rows += [[row[:size], trust[:size]]] * repeat
+                row, trust, repeat = [], [], 1
+
+        # How many rows are in the unreadable parts? The height tells the sum.
+        good = sum(r[0] is not None for r in rows)
+        gone = sum(r[1] for r in rows if r[0] is None)
+        if self.height is None:
+            self.height = good + round(gone * good / max(1, len(body) - gone))
+        spare, done, out, sure = max(0, self.height - good), 0, [], []
+        blank = [255] * size
+        for r in rows:
+            if r[0] is not None:
+                out.append(r[0])
+                sure.append(r[1])
+                continue
+            before = round(spare * done / gone)
+            done += r[1]
+            for _ in range(round(spare * done / gone) - before):
+                out.append(blank)
+                sure.append([0] * size)
+        while len(out) < self.height:
+            out.append(blank)
+            sure.append([0] * size)
+        self.pixels(np.array(out[:self.height], np.uint8),
+                    np.array(sure[:self.height], float))
+
+    def unpack_pcx(self):
+        size = (self.width + 7) // 8 * self.planes \
+            if self.planes != 255 else self.row_size(self.width)
+        self.height = self.height or 1
+        out, sure, i = bytearray(), [], 0
+        while i < len(self.body) and len(out) < size * self.height:
+            v, n, s = self.body[i], 1, self.sure[i]
+            if v >= 0xC0 and i + 1 < len(self.body):
+                n, i = v & 63, i + 1
+                v, s = self.body[i], min(s, self.sure[i])
+            out += bytes([v]) * n
+            sure += [s] * n
+            i += 1
+        want = size * self.height
+        out = bytes(out[:want]).ljust(want, b"\0")
+        sure = (sure + [0] * want)[:want]
+        self.pixels(255 - np.frombuffer(out, np.uint8).reshape(-1, size),
+                    np.array(sure, float).reshape(-1, size))
+
+    def pixels(self, rows, sure):
+        """Packed rows -> one value per pixel; holes take over the pixel
+        above."""
+        rows = 255 - rows
+        if self.planes != 255:
+            each = (self.width + 7) // 8
+            bits = np.unpackbits(rows, axis=1).reshape(
+                len(rows), self.planes, each * 8)
+            rows = sum(bits[:, p].astype(np.uint8) << p
+                       for p in range(self.planes))
+            sure = np.repeat(sure.reshape(len(sure), self.planes, each)
+                             .min(axis=1), 8, axis=1)
+        self.image = rows[:, :self.width].copy()
+        self.trust = sure[:, :self.width]
+        for y in range(1, self.height):
+            hole = self.trust[y] == 0
+            self.image[y][hole] = self.image[y - 1][hole]
+
+
+def write_png(path, image, palette):
+    def chunk(name, data):
+        return (struct.pack(">I", len(data)) + name + data
+                + struct.pack(">I", zlib.crc32(name + data)))
+    h, w = image.shape
+    raw = np.zeros((h, w + 1), np.uint8)
+    raw[:, 1:] = image
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 3, 0, 0, 0))
+                + chunk(b"PLTE", bytes(v for c in palette for v in c))
+                + chunk(b"IDAT", zlib.compress(raw.tobytes(), 9))
+                + chunk(b"IEND", b""))
+
+
+# ------------------------------------------------------------------- pages
+#
+# 'VR' or 'VT', u16 offset of the object tree, header up to 16, strings and
+# text descriptions, then the objects as in a GEM resource file, 24 bytes each:
+#   s16 next, first child, last child; u16 type, flags, state (big endian);
+#   4 bytes depending on the type; s16 x, y, width, height (little endian)
+
+PICTURE_OBJECTS = 0x21, 0x27, 0x2A
+OBJECTS = (0x14, 0x16, 0x1A, 0x23, 0x25, 0x26, 0x2C) + PICTURE_OBJECTS
+
+
+class Page:
+    def __init__(self, record):
+        self.data, self.sure = record.data, record.sure
+        at = int.from_bytes(self.data[2:4], "little")
+        if self.sure[2:4].min(initial=1) < 1 or not self.plausible(at):
+            at = max(range(16, max(17, len(self.data) - 23)),
+                     key=lambda p: (self.plausible(p), p == at))
+        self.objects = []
+        for p in range(at, len(self.data) - 23, 24):
+            follow, child, _, kind = struct.unpack_from(">hhhH", self.data, p)
+            x, y, w, h = struct.unpack_from("<hhhh", self.data, p + 16)
+            self.objects.append(dict(
+                next=follow, child=child, kind=kind & 255, colour=kind >> 8,
+                flags=self.data[p + 9], x=x, y=y, w=w, h=h,
+                sure=self.sure[p:p + 24].min(), spec=p + 12,
+                number=int.from_bytes(self.data[p + 12:p + 14], "little"),
+                good=self.good(p)))
+
+    def good(self, p):
+        """Does an object at p make sense?"""
+        x, y, w, h = struct.unpack_from("<hhhh", self.data, p + 16)
+        return self.data[p + 7] in OBJECTS and 0 <= x < SCREEN[0] \
+            and 0 <= y < SCREEN[1] and 0 < w <= SCREEN[0] \
+            and 0 < h <= SCREEN[1] and self.sure[p + 7] > 0
+
+    def plausible(self, p):
+        """How many objects from p on make sense, the first being the frame."""
+        if p < 16 or p + 24 > len(self.data) or self.data[p + 7] != 0x14:
+            return 0
+        return sum(self.good(q) for q in range(p, len(self.data) - 23, 24))
+
+    def word(self, p):
+        return int.from_bytes(self.data[p:p + 2], "big")
+
+    def string(self, p):
+        """Position and end of a text (zero-terminated)."""
+        end = self.data.find(b"\0", p)
+        return p, end if 0 < end < p + 300 else min(len(self.data), p + 80)
+
+    def label(self, o):
+        """Text of a button or boxed text: (start, end), style position."""
+        p = self.word(o["spec"] + 2) - 36
+        if not 4 <= p < len(self.data) or self.sure[o["spec"] + 2:
+                                                     o["spec"] + 4].min() == 0:
+            return None, None
+        if o["kind"] != 0x16:
+            return self.string(p), None
+        if p + 28 > len(self.data) or self.sure[p + 2:p + 4].min() == 0:
+            return None, None
+        at = self.word(p + 2) - 36
+        return (self.string(at) if 4 <= at < len(self.data) else None), p
+
+    def placed(self):
+        """Objects with their position on the screen, in drawing order."""
+        out, seen = [], set()
+
+        def walk(i, left, top):
+            while 0 <= i < len(self.objects) and i not in seen:
+                seen.add(i)
+                o = self.objects[i]
+                x, y = left + o["x"], top + o["y"]
+                if o["good"]:
+                    out.append((o, x, y))
+                if i and o["child"] > 0 and o["good"]:
+                    walk(o["child"], x, y)
+                if not i:
+                    break
+                i = o["next"]
+
+        walk(0, 0, 0)
+        walk(1, 7, 7)
+        for i, o in enumerate(self.objects):    # cut off by a damaged link
+            if i not in seen and o["good"]:
+                walk(i, 7, 7)
+        return out
+
+
+def picture_sizes(records):
+    """{picture number: [(width, height)]} as the pages display them or as
+    another version of the picture says."""
+    sizes = {}
+    for r in records:
+        if r.kind == "picture" and len(r.data) > 10 \
+                and r.sure[6:10].min() > 0.8:
+            sizes.setdefault(r.number, []).append(
+                struct.unpack_from("<HH", r.data, 6))
+        if r.kind == "page":
+            for o in Page(r).objects:
+                if o["kind"] in PICTURE_OBJECTS and o["good"] \
+                        and o["sure"] > 0.6:
+                    sizes.setdefault(o["number"], []).append((o["w"], o["h"]))
+    return sizes
+
+
+# ----------------------------------------------------------- texts and sound
+
+def decode_text(data, sure, start=0, end=None):
+    """(character, certainty) pairs; a middle dot stands for a missing one."""
+    out = []
+    part = data[start:end]
+    for c, s in zip(part.decode("cp437"), sure[start:end]):
+        if s == 0:
+            out.append(("\u00b7", 0))
+        elif c == "\r":
+            out.append(("\n", s))
+        elif c == "\n" and out and out[-1][0] == "\n":
+            continue
+        elif c >= " " or c == "\n":
+            out.append((c, s))
+        elif s < 1:
+            out.append(("\u00b7", 0))
+    while out and out[-1][0] in "\n ":
+        out.pop()
+    return out
+
+
+def record_text(record):
+    skip = 2 if record.kind == "document" else 0
+    end = len(record.data)
+    while end > skip and record.data[end - 1] == 0:
+        end -= 1
+    return decode_text(record.data, record.sure, skip, end)
+
+
+def write_text(path, record):
+    text = "".join(c for c, _ in record_text(record))
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text + "\n")
+
+
+def write_sound(path, record):
+    """Creative Voice File -> WAV."""
+    data, sure = record.data, record.sure
+    rate, bits, channels, parts = 11025, 8, 1, []
+    p = 26
+    while p + 4 <= len(data):
+        kind, size = data[p], int.from_bytes(data[p + 1:p + 4], "little")
+        head = {1: 2, 2: 0, 9: 12}.get(kind)
+        if head is None or size <= head:
+            break
+        info = data[p + 4:p + 16]
+        if kind == 1:
+            rate = round(1e6 / (256 - info[0]))
+        elif kind == 9:
+            rate, bits, channels = struct.unpack_from("<IBB", info)
+        parts.append(slice(p + 4 + head, min(len(data), p + 4 + size)))
+        p += 4 + size
+    if not parts or not 4000 <= rate <= 48000 or bits not in (8, 16) \
+            or channels not in (1, 2):
+        rate, bits, channels, parts = 11025, 8, 1, [slice(42, len(data))]
+    pcm = np.concatenate([np.frombuffer(data[c], np.uint8) for c in parts])
+    trust = np.concatenate([sure[c] for c in parts])
+    if bits == 8 and channels == 1 and 0 < (trust > 0).sum() < len(pcm):
+        x = np.arange(len(pcm))
+        pcm = np.interp(x, x[trust > 0], pcm[trust > 0]).astype(np.uint8)
+    with wave.open(path, "wb") as f:
+        f.setparams((channels, bits // 8, rate, 0, "NONE", ""))
+        f.writeframes(pcm.tobytes()[:len(pcm) // 4 * 4])
+
+
+# ---------------------------------------------------------------- web page
+
+STYLE = """
+body { font: 15px/1.5 system-ui, sans-serif; margin: 2rem auto;
+  max-width: 980px; padding: 0 1rem; color: #222; background: #e8e8e4 }
+h2 { margin: 3rem 0 .5rem; font-size: 1.1rem }
+.page { position: relative; width: 640px; height: 440px; zoom: 1.5;
+  background: #ddd; overflow: hidden; border: 1px solid #555 }
+.page > * { position: absolute; box-sizing: border-box; overflow: hidden }
+.page a { background: #fff; color: #000; border: 1px solid #000;
+  box-shadow: inset -2px -2px #aaa; text-align: center;
+  text-decoration: none; font: 13px/1.6 monospace }
+.page a { z-index: 1 }
+.page pre, .file pre { margin: 0; overflow: auto; white-space: pre-wrap }
+.page pre { font-family: Arial, sans-serif; line-height: 1.2 }
+.page pre.mono { font-family: monospace }
+.label { display: flex; align-items: center; white-space: pre;
+  font-family: Arial, sans-serif; line-height: 1 }
+.icon, .none { background: #ccc; color: #555; font: 10px sans-serif;
+  text-align: center }
+.file { background: #fff; border: 1px solid #999; padding: 1rem;
+  margin: 1rem 0; overflow: auto }
+.file pre { font: 13px/1.35 monospace }
+i { font-style: normal; opacity: .55 }
+img { image-rendering: pixelated }
+"""
+
+
+def to_html(chars):
+    """Uncertain characters are shown paler."""
+    out, dim = [], False
+    for c, s in chars:
+        if (s < 0.9) != dim and c != "\n":
+            dim = not dim
+            out.append("<i>" if dim else "</i>")
+        out.append(html.escape(c))
+    return "".join(out) + ("</i>" if dim else "")
+
+
+def css_colour(number, share=7):
+    """GEM colour number, mixed with white for the fill patterns 0..7."""
+    rgb = EGA[GEM[number & 15]]
+    return "#" + "".join(f"{255 - (255 - v) * min(share, 7) // 7:02x}"
+                         for v in rgb)
+
+
+def page_html(record, files):
+    """One page. files: {number: (kind, file, record)}"""
+    page, out, shown = Page(record), [], set()
+    for o, x, y in page.placed():
+        kind, number, w, h = o["kind"], o["number"], o["w"], o["h"]
+        box = f"left:{x}px;top:{y}px;width:{w}px;height:{h}px"
+        have, path, other = files.get(number, ("", "", None))
+
+        def framed(word, width):
+            style = (f";background:{css_colour(word, word >> 4 & 7)}"
+                     f";color:{css_colour(word >> 8)}")
+            if width:
+                width = min(4, width if width < 128 else 256 - width)
+                style += f";border:{width}px solid {css_colour(word >> 12)}"
+            return style
+
+        if kind == 0x14:
+            style = framed(page.word(o["spec"] + 2), page.data[o["spec"] + 1])
+            out.append(f'<div style="{box}{style}"></div>')
+        elif kind == 0x16:
+            where, p = page.label(o)
+            if where is None:
+                out.append(f'<div class="none" style="{box}">?</div>')
+                continue
+            chars = decode_text(page.data, page.sure, *where)
+            size = max(8, min(h * .8, 1.9 * w / max(1, len(chars))))
+            align = {1: "flex-end", 2: "center"}.get(page.word(p + 16),
+                                                     "flex-start")
+            style = framed(page.word(p + 18), page.data[p + 23])
+            out.append(f'<div class="label" style="{box}{style};font-size:'
+                       f'{size:.0f}px;justify-content:{align}">'
+                       f"<span>{to_html(chars)}</span></div>")
+        elif kind in (0x1A, 0x25, 0x2C):
+            where, _ = page.label(o)
+            text = to_html(decode_text(page.data, page.sure, *where)) \
+                if where else "?"
+            if kind == 0x1A:
+                path = f"#page-{number}"
+            elif other is not None:
+                shown.add(number)
+            link = f' href="{html.escape(path)}"' if path else ""
+            out.append(f'<a{link} style="{box}">{text}</a>')
+        elif kind in PICTURE_OBJECTS and have == "picture":
+            shown.add(number)
+            out.append(f'<img src="{html.escape(path)}" alt="" '
+                       f'style="left:{x}px;top:{y}px">')
+        elif kind == 0x26 and have in ("text", "document"):
+            shown.add(number)
+            chars = record_text(other)
+            lines = "".join(c for c, _ in chars).split("\n")
+            # nearly the longest: damaged texts have lines run together
+            longest = sorted(map(len, lines))[len(lines) * 9 // 10]
+            p = page.word(o["spec"] + 2) - 36
+            mono = 4 <= p < len(page.data) - 20 and page.word(p + 12) < 128
+            size = min(15, h / len(lines) / 1.2,
+                       w / max(1, longest) / (.6 if mono else .5))
+            out.append(f'<pre{" class=mono" * mono} style="{box};font-size:'
+                       f'{max(8, size):.1f}px">{to_html(chars)}</pre>')
+        elif kind == 0x23:
+            out.append(f'<div class="icon" style="{box}" title="symbol of '
+                       f'the original program"></div>')
+        else:
+            out.append(f'<div class="none" style="{box}">'
+                       + (f"no. {number} is missing" if number else "?")
+                       + "</div>")
+    return "\n".join(out), shown
+
+
+def write_index(path, title, records, files):
+    parts, shown = [], set()
+    pages = {r.number: r for r in reversed(records)
+             if r.kind == "page" and not r.deleted}
+    for number in sorted(pages):
+        body, used = page_html(pages[number], files)
+        shown |= used
+        parts.append(f'<h2 id="page-{number}">Page {number}</h2>\n'
+                     f'<div class="page">\n{body}\n</div>')
+    rest = [f for r in records for f in [r.file]
+            if f and (files.get(r.number, ("", ""))[1] != f
+                      or r.number not in shown)]
+    if rest:
+        parts.append("<h2>Not shown on a page</h2>")
+    for r in records:
+        if r.file not in rest:
+            continue
+        name = html.escape(r.file)
+        if r.kind == "picture":
+            view = f'<img src="{name}" alt="">'
+        elif r.kind == "sound":
+            view = f'<audio controls src="{name}"></audio>'
+        elif r.kind in ("text", "document"):
+            view = f"<pre>{to_html(record_text(r))}</pre>"
+        else:
+            view = ""
+        parts.append(f'<div class="file"><a href="{name}">{name}</a>'
+                     f"<br>{view}</div>")
+    title = html.escape(title)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f'<!DOCTYPE html>\n<html lang="de">\n<meta charset="utf-8">\n'
+                f"<title>{title}</title>\n<style>{STYLE}</style>\n"
+                f"<h1>{title}</h1>\n" + "\n".join(parts) + "\n</html>\n")
+
+
+# -------------------------------------------------------------------- main
+
+FOLDERS = {"picture": ("pictures", ".png"), "text": ("texts", ".txt"),
+           "document": ("documents", ".txt"), "sound": ("sounds", ".wav"),
+           "program": ("programs", ".bin"),
+           "music": ("sounds", ".cmf"), "page": ("", ""), "list": ("", ""),
+           "unknown": ("unknown", ".bin")}
+
+
+def find_index(path, data):
+    """The .IDX belonging to a database: the file next to it whose offsets
+    lead to records."""
+    best, folder = (0, None), os.path.dirname(os.path.abspath(path))
+    for name in sorted(os.listdir(folder)):
+        other = os.path.join(folder, name)
+        if not os.path.isfile(other) or os.path.getsize(other) > 200000:
+            continue
+        with open(other, "rb") as f:
+            if f.read(3) != b"GS\x01":
+                continue
+        entries = read_index(other, data)
+        hits = sum(data[o + 4:o + 10] == struct.pack("<HHH", 0, n, 0)
+                   for o, n in entries.items())
+        if hits > len(entries) / 2:
+            best = max(best, (hits, other))
+    return best[1]
+
+
+def unpack_picture(job):
+    record, hints = job
+    try:
+        return Picture(record, hints)
+    except ValueError as e:
+        return str(e)
+
+
+def combine(picture, older):
+    """Fill the holes of a picture from a replaced version of it."""
+    if picture.image.shape != older.image.shape:
+        return
+    both = (picture.trust == 1) & (older.trust == 1)
+    if both.sum() < 500 or \
+            (picture.image == older.image)[both].mean() < 0.9:
+        return
+    better = older.trust > picture.trust
+    picture.image[better] = older.image[better]
+    picture.trust[better] = older.trust[better]
+
+
+def extract(path, outdir, index_path=None, jobs=None):
+    src = Source(path)
+    index_path = index_path or find_index(path, src.data)
+    index = read_index(index_path, src.data) if index_path else {}
+    records = find_records(src, index)
+    print(f"{os.path.basename(path)}: {len(records)} records"
+          + (f", index {os.path.basename(index_path)}" if index_path else ""))
+
+    for folder, _ in FOLDERS.values():
+        if folder and any(FOLDERS[r.kind][0] == folder for r in records):
+            os.makedirs(os.path.join(outdir, folder), exist_ok=True)
+    os.makedirs(outdir, exist_ok=True)
+
+    used, files = set(), {}
+    for r in records:
+        folder, ending = FOLDERS[r.kind]
+        r.file = ""
+        if not folder or not (r.sure > 0).any():
+            continue
+        base = f"{folder}/{r.number:03d}" + "_old" * r.deleted
+        name, k = base, 1
+        while name in used:
+            k += 1
+            name = f"{base}_{k}"
+        used.add(name)
+        r.file = name + ending
+        if not r.deleted and r.kind != "unknown" and r.number:
+            files.setdefault(r.number, (r.kind, r.file, r))
+
+    pictures = [r for r in records if r.kind == "picture"]
+    sizes = picture_sizes(records)
+    work = [(r, sizes.get(r.number, ())) for r in pictures]
+    order = sorted(range(len(work)), key=lambda i: -len(work[i][0].data))
+    damaged = any(r.sure.min(initial=1) < 1 for r in pictures)
+    jobs = jobs or min(8, max(1, (os.cpu_count() or 2) // 2))
+    if damaged and sum(len(r.data) for r in pictures) > 100000:
+        print(f"unpacking {len(pictures)} damaged pictures, "
+              "this takes a few minutes", flush=True)
+    if damaged and jobs > 1 and len(work) > 1:
+        with multiprocessing.Pool(min(jobs, len(work))) as pool:
+            done = pool.map(unpack_picture, [work[i] for i in order], 1)
+    else:
+        done = [unpack_picture(work[i]) for i in order]
+    result = {id(work[i][0]): p for i, p in zip(order, done)}
+    for r in pictures:
+        picture = result[id(r)]
+        if isinstance(picture, str):
+            print(f"  picture {r.number} at {r.offset}: {picture}")
+            r.file = ""
+            files = {n: f for n, f in files.items() if f[2] is not r}
+            continue
+        for old in pictures:
+            if old.deleted and not r.deleted and old.number == r.number \
+                    and not isinstance(result[id(old)], str):
+                combine(picture, result[id(old)])
+        write_png(os.path.join(outdir, r.file), picture.image,
+                  picture.palette)
+        print(f"  {r.file}: {picture.width} x {picture.height}, "
+              f"{100 * (picture.trust > 0).mean():.0f}% of the pixels read")
+
+    for r in records:
+        if not r.file or r.kind == "picture":
+            continue
+        target = os.path.join(outdir, r.file)
+        if r.kind in ("text", "document"):
+            write_text(target, r)
+        elif r.kind == "sound":
+            write_sound(target, r)
+        else:
+            with open(target, "wb") as f:
+                f.write(r.data)
+    title = os.path.splitext(os.path.basename(path))[0]
+    write_index(os.path.join(outdir, "index.html"), title, records, files)
+
+    names = collections.Counter(r.kind for r in records if not r.deleted)
+    print(", ".join(f"{n} {k}{'s' * (n > 1 and k not in ('music', 'unknown'))}"
+                    for k, n in names.most_common() if k != "list"))
+    print(f"open {os.path.join(outdir, 'index.html')} in a browser")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Unpack a VideoDat database (.VDB): pages, texts, "
+                    "pictures and sounds.")
+    ap.add_argument("input", help="the .VDB file")
+    ap.add_argument("-o", "--outdir",
+                    help="output folder (default: name of the .VDB without "
+                         "its ending, next to it)")
+    ap.add_argument("--idx", metavar="FILE",
+                    help="the .IDX of the database (default: looked up next "
+                         "to it)")
+    ap.add_argument("--jobs", type=int,
+                    help="pictures to unpack at the same time")
+    args = ap.parse_args(argv)
+    if not os.path.isfile(args.input):
+        ap.error(f"no such file: {args.input}")
+    outdir = args.outdir or os.path.splitext(args.input)[0]
+    if os.path.isfile(outdir):
+        ap.error(f"{outdir} is a file, pass another folder with -o")
+    extract(args.input, outdir, args.idx, args.jobs)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

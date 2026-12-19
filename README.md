@@ -33,6 +33,13 @@ With `--estimate`, `recover.py` also fills gaps from the faint remains of the
 second field, if the video still contains them. These bytes are estimates and
 are listed separately. `tune.py` suggests the option when it makes sense.
 
+If the recovered files include a `.VDB`, `extract_vdb.py` unpacks it. It is an
+electronic magazine with pages, texts, pictures and sounds:
+
+```sh
+python extract_vdb.py out/WDRCC-03.VDB
+```
+
 ## What they produce
 
 `main.py`:
@@ -53,6 +60,16 @@ are listed separately. `tune.py` suggests the option when it makes sense.
 | Audio preview with interpolated gaps, for fragments and voice files | `<outdir>/*_preview.wav` |
 
 Characters of a file name that were not captured are replaced by `_`.
+
+`extract_vdb.py`:
+
+| Output | File |
+|---|---|
+| The magazine with all pages and working buttons, for the browser | `<outdir>/index.html` |
+| Texts and documents (UTF-8) | `<outdir>/texts/*.txt`, `<outdir>/documents/*.txt` |
+| Pictures | `<outdir>/pictures/*.png` |
+| Sounds; music stays in its original format | `<outdir>/sounds/*.wav`, `*.cmf` |
+| Contents that could not be identified, and programme entries | `<outdir>/unknown/*.bin`, `<outdir>/programs/*.bin` |
 
 ## Frame format
 
@@ -99,8 +116,9 @@ See the related projects below.
 
 - [channel-videodat-decoder](https://github.com/itewreed/channel-videodat-decoder)
   decodes PRO7 recordings (1990 and 1993 variants), but not the WDR format. It
-  also includes `vdb_extract.py`, which extracts pictures and pages from VideoDat
-  databases (`.VDB`). It has not been tested with files recovered by this tool.
+  also includes `vdb_extract.py` for VideoDat databases (`.VDB`). Its description
+  of the file format was the basis for `extract_vdb.py` in this repository, which
+  is separate code made for damaged files and also reads 256-colour pictures.
 - [raspi-teletext](https://github.com/itewreed/raspi-teletext/tree/claude/videodat-encoder-l0e2aj)
   (VideoDat branch) is an encoder for the PRO7 format. It sends VideoDat from a
   Raspberry Pi or simulates a capture.
@@ -113,7 +131,7 @@ See the related projects below.
 
 No third-party Python packages, with two exceptions:
 
-- `recover.py --estimate` needs `numpy` (`python -m pip install numpy`, or
+- `recover.py --estimate` and `extract_vdb.py` need `numpy` (`python -m pip install numpy`, or
   `sudo apt install python3-numpy` on Debian and Ubuntu).
 - `train_estimate.py`, which is only needed to make new models, also needs
   PyTorch.
@@ -234,6 +252,39 @@ python train_estimate.py capture.mp4 --lines 0,2 --bit-width 8.02 --phase 35 -o 
 python recover.py capture.mp4 --estimate --model models/mine.npz -o out
 ```
 
+## Usage: `extract_vdb.py`
+
+```sh
+python extract_vdb.py out/WDRCC-03.VDB
+```
+
+This creates the folder `out/WDRCC-03`. Open its `index.html` in a browser.
+
+| Option | Meaning |
+|---|---|
+| `-o FOLDER` | output folder (default: name of the `.VDB` without its ending, next to it) |
+| `--idx FILE` | the `.IDX` of the database (default: looked up next to it) |
+| `--jobs N` | number of pictures to unpack at the same time |
+
+Keep the `.IDX`, `.missing.txt` and `.estimated.txt` files next to the `.VDB`.
+The tool uses them to find records with a damaged header and to see which bytes
+it can trust. In the pictures, a single wrong control byte would garble
+everything after it, so the tool looks for the reading in which all rows come
+out complete. With many gaps this takes a few minutes.
+
+How damage shows in the result:
+
+- A middle dot (`·`) stands for a character that was never received. In
+  `index.html`, uncertain characters are paler.
+- Pixels that were never received are copied from the row above.
+- Grey areas on a page stand for texts or pictures that are missing. Small grey
+  squares are symbols that were part of the original viewer program.
+- Records that were replaced by a newer version but are still in the file are
+  saved with `_old` in their name.
+
+Fonts and text sizes are approximations, because the original fonts are not in
+the file.
+
 ## Worked example: a deinterlaced broadcast recording
 
 The recordings themselves are not part of this repository. The figures below
@@ -269,6 +320,12 @@ On a section that was not used for training, the model read 94.6 % of the hidden
 bits correctly, and the stated certainty matched the real error rate within
 about two percentage points.
 
+From this damaged `.VDB`, `extract_vdb.py` restores 41 of the 45 pages (a few of
+them empty or incomplete), 57 texts, 13 pictures, 2 documents and the opening
+sound. Most texts read well, with single wrong or missing letters. The photos
+are clearly recognisable. The drawings with 16 colours suffer more, because they
+are packed more tightly.
+
 Guaranteed complete files still need a capture with **both fields intact**, i.e.
 interlaced and at the original 25 fps.
 
@@ -283,6 +340,13 @@ interlaced and at the original 25 fps.
   second field is much fainter.
 - Where the two copies of a block disagree, some recovered bytes may be wrong.
   In the 1995 recording this affects about 280 of 4,740 blocks.
+- Next to a dropped frame, `recover.py` cannot always tell where exactly the frame
+  is missing. Some bytes are then written 32 or 40 positions too early, although
+  they count as received. In one picture that was sent in two versions, this
+  affected about 1 % of the bytes.
+- `extract_vdb.py` has been tested with one real database (1995). Programme
+  entries, monochrome pictures on pages and older picture formats are only
+  supported as far as the format description goes.
 - `main.py` has only been tested with synthetic signals so far, because no
   complete real recording was available. `selftest.py` does not cover
   `tune.py`.
@@ -298,8 +362,10 @@ interlaced and at the original 25 fps.
 - `estimate.py`: reads the faint second field for `recover.py --estimate`.
 - `models/`: trained models for `estimate.py`.
 - `train_estimate.py`: makes a model from a long recording.
+- `extract_vdb.py`: unpacks a `.VDB` database and rebuilds its pages.
 - `tune.py`: analyses a capture and suggests the tool and its settings.
-- `selftest.py`: tests `main.py` and `recover.py` with generated signals.
+- `selftest.py`: tests `main.py`, `recover.py` and `extract_vdb.py` with
+  generated signals and files.
 
 ## Provenance
 
@@ -308,7 +374,8 @@ reads a live BT848 capture-card DMA buffer; this fork replaces the capture loop
 with a file reader and parameterizes the fixed BT848 geometry. The byte-level
 decode follows the original, with two additions: buffered blocks are flushed at
 end-of-stream, and directories and files are only created from headers with a
-correct checksum. `recover.py` is new and not part of MultiDec.
+correct checksum. `recover.py` and `extract_vdb.py` are new and not part of
+MultiDec.
 
 ## License
 
