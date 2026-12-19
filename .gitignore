@@ -9,6 +9,8 @@ venv/
 *.mkv
 *.avi
 *.gray
+*.vbi
+/examples/
 
 # Decoder output
 /out/
