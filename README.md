@@ -15,7 +15,7 @@ still contains those lines and recovers the data.
 | Your capture | Tool |
 |---|---|
 | Every VideoDat line survives, in order (both fields, no dropped frames) | `main.py` |
-| Deinterlaced and/or frame-rate converted video, e.g. a typical MP4 | `recover.py` |
+| Deinterlaced and/or frame-rate converted video, e.g. a typical MP4 | `recover.py`, usually with `--estimate` |
 
 Not sure? Run `tune.py` first. It analyses the video and prints the right
 command with all settings:
@@ -28,6 +28,10 @@ python tune.py capture.mp4
 one missing line and the current block is lost. `recover.py` expects gaps. It
 puts the surviving bytes back in their original positions, merges the repeated
 copies of each block, and reports exactly which bytes were never captured.
+
+With `--estimate`, `recover.py` also fills gaps from the faint remains of the
+second field, if the video still contains them. These bytes are estimates and
+are listed separately. `tune.py` suggests the option when it makes sense.
 
 ## What they produce
 
@@ -44,6 +48,7 @@ copies of each block, and reports exactly which bytes were never captured.
 |---|---|
 | Recovered files, missing bytes written as `0x00` | `<outdir>/<file>` |
 | List of the missing byte ranges | `<outdir>/<file>.missing.txt` |
+| With `--estimate`: list of the estimated byte ranges and how certain they are | `<outdir>/<file>.estimated.txt` |
 | Payload fragment (gaps `0x80`), if the clip contains no start-of-file block | `<outdir>/fragment_LBNxx-yy.bin` |
 | Audio preview with interpolated gaps, for fragments and voice files | `<outdir>/*_preview.wav` |
 
@@ -106,7 +111,12 @@ See the related projects below.
 - `ffmpeg` / `ffprobe` 5.1 or newer on `PATH` (for `-fps_mode`; not needed for
   raw gray input to `main.py`). On Windows, running the scripts in WSL works.
 
-No third-party Python packages.
+No third-party Python packages, with two exceptions:
+
+- `recover.py --estimate` needs `numpy` (`python -m pip install numpy`, or
+  `sudo apt install python3-numpy` on Debian and Ubuntu).
+- `train_estimate.py`, which is only needed to make new models, also needs
+  PyTorch.
 
 ## Important: the input
 
@@ -114,7 +124,8 @@ The VideoDat lines must be visible in the video, typically as flickering black
 and white dashes in the top image rows. Many digitizers crop them out; such a
 file contains no data. Best is an **interlaced full-field capture** in which
 every data line survives (or a raw 8-bit grayscale dump of those lines, for
-`main.py`). Deinterlaced files can only be recovered partially.
+`main.py`). From deinterlaced files, part of the data can only be estimated (see
+`--estimate` below).
 
 The image rows, the bit width and the position of the first bit differ from
 capture to capture. You don't have to work them out yourself: `tune.py` measures
@@ -137,10 +148,13 @@ bit grid     : 8.032 px per bit, phase 33.8 px
 data rows    : 0, 1, 2
 data lines   : 2 different, clearest in rows 0, 2
 block check  : 1 of 86 complete blocks have a correct checksum
+second field : clear traces (strength 0.61)
 
 Data is missing between the lines (deinterlaced or converted video): use recover.py
+The second field is still faintly visible, so --estimate can fill many of the
+gaps (needs numpy). Without it, only bytes that were really received are used.
 
-  python3 recover.py WDR.mp4 --lines 0,2 --bit-width 8.032 --phase 33.8 -o out
+  python3 recover.py WDR.mp4 --lines 0,2 --bit-width 8.032 --phase 33.8 --estimate -o out
 ```
 
 A complete recording has four different data lines per frame (two fields with
@@ -184,8 +198,41 @@ python recover.py capture.mp4 -o out
 | `--phase 35` | position of the first start bit |
 | `--adr 86` | address of the data channel in hex (default: detected) |
 | `--rate 11025` | sample rate of the audio previews |
+| `--estimate` | fill gaps from the faint second field |
+| `--model FILE` | model for `--estimate` (default: `models/wdr1995.npz`) |
 
 The defaults fit an 854x474 capture whose data sits in rows 0 and 2.
+
+## Estimating the missing field (`--estimate`)
+
+Many deinterlacers do not drop the second field but blend it weakly into the
+rows around the data lines. A small neural network can still read most of its
+bits. Received bytes are never changed. Each estimated byte gets a label in
+`<file>.estimated.txt`:
+
+| Label | Meaning |
+|---|---|
+| `verified` | the checksum of the block confirms it |
+| `corrected` | the checksum matched after changing one or two uncertain bits |
+| `estimated 93%` | not confirmed; about 93 % of the bytes in this range are right |
+
+Bytes that are less than 50 % certain stay missing. Only few blocks can be
+confirmed, because the checksum is a plain sum: several wrong bits can cancel
+each other out, so a match alone proves little.
+
+This helps with pictures, text and sound, where single wrong bytes do little
+harm. Compressed files and programs will usually stay broken.
+
+A model only fits recordings that were converted in the same way as the one it
+was trained on. `recover.py` tests this with bytes it knows from the second copy
+of each block, and ignores the model if it does not fit. The included model was
+trained on the 1995 recording described below. To make one for another long
+recording (a graphics card helps):
+
+```sh
+python train_estimate.py capture.mp4 --lines 0,2 --bit-width 8.02 --phase 35 -o models/mine.npz
+python recover.py capture.mp4 --estimate --model models/mine.npz -o out
+```
 
 ## Worked example: a deinterlaced broadcast recording
 
@@ -194,28 +241,36 @@ come from an 854x474 h264 MP4 (45 minutes) of a 1995 WDR Computerclub broadcast
 whose data lines survived in the top image rows.
 
 ```sh
-python recover.py WDR.mp4 -o out
+python recover.py WDR.mp4 --estimate -o out
 ```
 
 The transmission is named `WDRCC-03` and dated 11 March 1995:
 
-| File | Size | Recovered |
-|---|---|---|
-| `WDRCC-03.VDB` (container, starts with a voice clip) | 911,872 bytes | 77.0 % |
-| `WDRCC-03.IDX` | 378 bytes | 54.8 % |
-| `WDRCC-03.EXE` (LHa self-extracting archive) | about 289,680 bytes | 76.4 % |
+| File | Size | Received | Estimated | Still missing | Expected to be right |
+|---|---|---|---|---|---|
+| `WDRCC-03.VDB` (container, starts with a voice clip) | 911,872 bytes | 77.0 % | 19.1 % | 3.8 % | about 95 % |
+| `WDRCC-03.IDX` | 378 bytes | 54.8 % | 12.4 % | 32.8 % | about 66 % |
+| `WDRCC-03.EXE` (LHa self-extracting archive) | 289,858 bytes | 76.3 % | 17.9 % | 5.8 % | about 92 % |
+
+Without `--estimate`, only the bytes in the "Received" column are written and
+all others stay missing.
 
 **Why not 100 %?** Compression is not the problem; almost every line decodes
-without framing errors. The data is missing from the video:
+without framing errors. Part of the data is missing from the video:
 
-- Deinterlacing kept one field per frame, so only 20 of the 40 bytes sent per
-  frame are left.
+- Deinterlacing kept only one field per frame clearly, so only 20 of the 40
+  bytes sent per frame can be read directly. The other 20 are only faintly
+  visible and have to be estimated.
 - Converting 25 to 24.486 fps dropped one frame in every 47.6.
 - Each block is sent only twice, and the second copy fills only part of the
   gaps of the first.
 
-No decoder can restore those bytes. Complete files need a capture with **both
-fields intact**, i.e. interlaced and at the original 25 fps.
+On a section that was not used for training, the model read 94.6 % of the hidden
+bits correctly, and the stated certainty matched the real error rate within
+about two percentage points.
+
+Guaranteed complete files still need a capture with **both fields intact**, i.e.
+interlaced and at the original 25 fps.
 
 ## Known limitations
 
@@ -224,11 +279,13 @@ fields intact**, i.e. interlaced and at the original 25 fps.
   well with `--bit-width 6.0 --phase 35.5 --lines "0*0.3+1,2+3*0.8-1*0.15"`, but
   the files are not reconstructed correctly: short last blocks and
   end-of-file blocks change the repeat pattern it relies on.
+- The included model for `--estimate` does not fit that 1999 recording. Its
+  second field is much fainter.
 - Where the two copies of a block disagree, some recovered bytes may be wrong.
   In the 1995 recording this affects about 280 of 4,740 blocks.
 - `main.py` has only been tested with synthetic signals so far, because no
   complete real recording was available. `selftest.py` does not cover
-  `recover.py` or `tune.py`.
+  `tune.py`.
 
 ## Files
 
@@ -238,8 +295,11 @@ fields intact**, i.e. interlaced and at the original 25 fps.
   (`Work_VideoDat`, `Blockaustausch`, `DecodeBlockz`, …); a faithful port.
 - `main.py`: CLI, ffmpeg frame reader, dual output.
 - `recover.py`: gap-aware decoder for deinterlaced / frame-converted captures.
+- `estimate.py`: reads the faint second field for `recover.py --estimate`.
+- `models/`: trained models for `estimate.py`.
+- `train_estimate.py`: makes a model from a long recording.
 - `tune.py`: analyses a capture and suggests the tool and its settings.
-- `selftest.py`: round-trip test of `main.py` with a generated signal.
+- `selftest.py`: tests `main.py` and `recover.py` with generated signals.
 
 ## Provenance
 

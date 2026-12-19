@@ -11,16 +11,21 @@ Analyses a capture and suggests which tool to run, with all settings.
   3. assemble the byte stream the way main.py does and test block checksums:
      if they match, the capture is complete -> main.py
      if not, bytes are missing between the lines -> recover.py
+  4. in that case, look for faint remains of the second field in the rows
+     around the data lines -> recover.py --estimate
 
 Example:
     python tune.py capture.mkv
     python tune.py dump.gray --raw-input --width 2048 --height 32
 """
 import argparse
+import collections
+import itertools
 import os
 import shlex
 import sys
 
+import recover
 from main import probe_dimensions, iter_frames, require_ffmpeg
 from slicer import SliceParams, slice_line
 
@@ -212,6 +217,68 @@ def analyse(frames, width, top_rows):
             "complete": good >= 2 and good >= 0.5 * total}
 
 
+def faint_field(frames, width, rows, bw, phase):
+    """Strength (0..1) of the second field's traces, None if untestable.
+
+    Each block is sent twice, so many bytes of the missing field are known
+    from the other copy. If the picture still follows those bits after the
+    influence of the two visible lines is removed, the field is not gone."""
+    cells = [[slice_row(fr[r * width:(r + 1) * width], bw, phase)
+              for r in rows] for fr in frames]
+    data = [[v for g in pair for v in (g[0] if g else [None] * 10)]
+            for pair in cells]
+    recover.DATA_ADR = recover.detect_adr(data)
+    asm = recover.Assembler(recover.Timeline(data), collections.Counter())
+    truth = recover.known_bytes(list(asm.bodies(asm.run())))
+
+    def bits(values):           # 1 = white, with start and stop bits
+        return [b for v in values for b in
+                [1] + [1 - (v >> i & 1) for i in range(8)] + [0]]
+
+    samples = []                # frame, bit, visible pattern, hidden bits
+    for f, t in enumerate(asm.slot):
+        if t is None or None in data[f]:
+            continue
+        top, low = bits(data[f][:10]), bits(data[f][10:])
+        hidden = [[truth.get((t + shift) * recover.FRAME_BYTES + 20 + i)
+                   for i in range(20)] for shift in (-1, 0)]
+        for i in range(10):
+            near = [None if v[i + half] is None else bits([v[i + half]])
+                    for v in hidden for half in (0, 10)]
+            if near == [None] * 4:
+                continue
+            for k in range(1, 9):
+                c = 10 * i + k
+                samples.append((f, c, (*top[c - 1:c + 2], *low[c - 1:c + 2]),
+                                [n and n[k] for n in near]))
+    if len(samples) < 4000:
+        return None
+
+    strongest = 0
+    for r in range(rows[-1] + 2):
+        values = [at(frames[f][r * width:(r + 1) * width], phase + c * bw)
+                  for f, c, _, _ in samples]
+        groups = collections.defaultdict(list)
+        for v, (_, _, pattern, _) in zip(values, samples):
+            groups[pattern].append(v)
+        mean = {p: sum(v) / len(v) for p, v in groups.items()}
+        rest = [v - mean[s[2]] for v, s in zip(values, samples)]
+        for which in range(4):
+            pairs = [(e, s[3][which]) for e, s in zip(rest, samples)
+                     if s[3][which] is not None]
+            if len(pairs) < 1000:
+                continue
+            n = len(pairs)
+            me = sum(e for e, _ in pairs) / n
+            mb = sum(b for _, b in pairs) / n
+            cov = sum((e - me) * (b - mb) for e, b in pairs)
+            var = sum((e - me) ** 2 for e, _ in pairs) \
+                * sum((b - mb) ** 2 for _, b in pairs)
+            if var > 0:
+                strongest = max(strongest, abs(cov) / var ** 0.5)
+    return strongest
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Analyse a capture and suggest the right tool and settings.")
@@ -239,11 +306,9 @@ def main(argv=None):
         ap.error("--width/--height required for --raw-input")
 
     top_rows = min(args.top_rows, height)
-    frames = []
-    for fr in iter_frames(args.input, width, height, args.raw_input):
-        frames.append(fr[:top_rows * width])
-        if len(frames) >= args.max_frames:
-            break
+    source = iter_frames(args.input, width, height, args.raw_input)
+    frames = [fr[:top_rows * width]
+              for fr in itertools.islice(source, args.max_frames)]
     if not frames:
         ap.error("no frames read")
     print(f"analysed     : {len(frames)} frames, {width}x{height}")
@@ -283,10 +348,32 @@ def main(argv=None):
     if res["total"] < 2:
         print("\nToo few blocks in this clip for a certain verdict.")
     if len(rows) == 2 and not args.raw_input:
+        # the data may start late: read on until there is enough to test
+        for _ in range(4):
+            trace = faint_field(frames, width, rows, res["bit_width"],
+                                res["phase"])
+            more = [] if trace is not None else [
+                fr[:top_rows * width] for fr in itertools.islice(source, 900)]
+            if not more:
+                break
+            frames += more
+        option = ""
+        print("second field : " + (
+            "not enough data blocks to look for it" if trace is None else
+            f"{'clear' if trace >= 0.3 else 'weak'} traces (strength "
+            f"{trace:.2f})" if trace >= 0.1 else "no traces left"))
         print("\nData is missing between the lines (deinterlaced or converted "
-              "video): use recover.py\n")
-        print(f"  {python} recover.py {quoted} --lines {rows[0]},{rows[1]} "
-              f"{geometry} -o out")
+              "video): use recover.py")
+        if trace is not None and trace >= 0.3:
+            option = "--estimate "
+            print("The second field is still faintly visible, so --estimate "
+                  "can fill many of the\ngaps (needs numpy). Without it, only "
+                  "bytes that were really received are used.")
+        elif trace is not None and trace >= 0.1:
+            print("The traces of the second field are probably too weak for "
+                  "--estimate.")
+        print(f"\n  {python} recover.py {quoted} --lines {rows[0]},{rows[1]} "
+              f"{geometry} {option}-o out")
         return 0
     if len(rows) == 2:
         print("\nData is missing between the lines. recover.py could handle "

@@ -8,7 +8,7 @@
 Gap-aware VideoDat decoder for deinterlaced / frame-rate-converted captures.
 
 main.py (the MultiDec port) needs every transmitted byte in order. A capture
-that was deinterlaced keeps only one field per frame, so of each 40 bytes sent
+that was deinterlaced shows only one field clearly, so of each 40 bytes sent
 per frame (2 fields x 2 lines x 10 bytes) only 20 are left; a frame-rate
 conversion additionally drops or repeats whole frames. The surviving bytes are
 fine, but a sequential decoder loses its place immediately.
@@ -28,7 +28,12 @@ Missing bytes are written as 0x00 (0x80 in fragments) and are listed in
 <name>.missing.txt. Nothing is guessed, except in the *_preview.wav audio
 files, where gaps are interpolated to make them listenable.
 
+With --estimate, gaps are filled from the faint remains of the second field
+(see estimate.py). Every byte filled in that way is listed in
+<name>.estimated.txt.
+
     python recover.py sample.mp4 -o out
+    python recover.py sample.mp4 -o out --estimate
     python recover.py WDR_1999.mp4 -o out --bit-width 6.0 --phase 35.5 \\
         --lines "0*0.3+1,2+3*0.8-1*0.15"
 """
@@ -79,12 +84,15 @@ def parse_mix(spec):
     return mix
 
 
-def read_lines(path, width, mixes, phase, bit_width):
+def read_lines(path, width, mixes, phase, bit_width, tap=None):
     """Yield per frame a list of 20 byte values (None where a line is bad).
 
     Each data line is a weighted mix of image rows: vertical scaling spreads a
-    broadcast line over neighbouring rows, and the mix undoes that."""
+    broadcast line over neighbouring rows, and the mix undoes that.
+    tap: is called with the top rows of each frame (at least eight)."""
     nrows = max(max(m) for m in mixes) + 1
+    if tap:
+        nrows = max(nrows, 8)
     cells = [phase + i * bit_width for i in range(100)]
     grid = [(int(x), x - int(x)) for x in cells]
     if grid[-1][0] + 1 >= width:
@@ -99,6 +107,8 @@ def read_lines(path, width, mixes, phase, bit_width):
         buf = proc.stdout.read(size)
         if len(buf) < size:
             break
+        if tap:
+            tap(buf)
         frame = []
         for mix in mixes:
             line = None
@@ -478,15 +488,17 @@ class Assembler:
         return self.number(self.cut())
 
     def bodies(self, blocks):
-        """Yield (number, sys, bytes) with 56 AE FF stuffing undone."""
+        """Yield (number, sys, bytes, stream position of each byte) with
+        56 AE FF stuffing undone."""
         for pos, num, sys_byte, size in blocks:
             body = [self.byte(pos + i) for i in range(size)]
+            where = list(range(pos, pos + size))
             for i in range(size - 1, 7, -1):
                 if len(body) > wire_len(sys_byte) and \
                         body[i - 2:i + 1] == [0x56, 0xAE, 0xFF]:
-                    del body[i]
+                    del body[i], where[i]
             if len(body) == wire_len(sys_byte):
-                yield num, sys_byte, body
+                yield num, sys_byte, body, where
             else:               # a stuffed byte fell into a gap: unknown place
                 self.stats["unstuffable"] += 1
 
@@ -506,10 +518,49 @@ class Merger:
                 self.votes[number][i][v] += 1
 
 
+def merge(copies):
+    merger = Merger()
+    for number, sys_byte, body, _ in copies:
+        merger.add(number, sys_byte, body)
+    return merger
+
+
+def known_bytes(copies):
+    """Stream position -> value, also where only the other copy of the block
+    was received."""
+    votes = merge(copies).votes
+    return {pos: next(iter(votes[number][i]))
+            for number, _, _, where in copies for i, pos in enumerate(where)
+            if len(votes[number].get(i, ())) == 1}
+
+
+def estimate_gaps(field, tl, asm, copies):
+    """Read the faint second field: {block: {index: log odds of the bits}}."""
+    import estimate
+    slots = [None if None in tl.frames[f] else t
+             for f, t in enumerate(asm.slot)]
+    logits = field.logits()
+    where, fit, known = estimate.place(logits, slots, known_bytes(copies))
+    if known < 1000 or fit < estimate.MIN_FIT:
+        print("second field : not used, "
+              + ("too little data to test the model" if known < 1000 else
+                 f"the model does not fit this recording (only {100 * fit:.0f}%"
+                 " of the known bits right)"))
+        return None
+    print(f"second field : found in {len(where)} of {len(slots)} frames, "
+          f"{100 * fit:.1f}% of {known} known bits read correctly")
+    return estimate.collect(logits, where, copies)
+
+
 # --------------------------------------------------------------- finishing
 
-def finish(merger, stats):
-    """number -> (key, payload list with None for gaps, state)."""
+def finish(merger, stats, evidence=None):
+    """number -> (key, payload list with None for gaps, state, notes).
+
+    evidence: result of estimate_gaps(). notes says for each payload byte how
+    it was estimated; None is a received byte."""
+    if evidence is not None:
+        import estimate
     out = {}
     for num in sorted(merger.votes):
         size = wire_len(merger.sys[num])
@@ -543,7 +594,13 @@ def finish(merger, stats):
                 state = "ok" if want == have & 0xFFFF else "bad"
         elif not gaps:
             state = "unverified"
-        out[num] = (body[5], body[6:-2], state)
+        notes = [None] * size
+        if evidence is not None and state == "gaps":
+            body, notes = estimate.fill(body, evidence.get(num, {}))
+            labels = {n[0] for n in notes if n}
+            state = next((s for s in ("verified", "corrected", "estimated")
+                          if s in labels), state)
+        out[num] = (body[5], body[6:-2], state, notes[6:-2])
     return out
 
 
@@ -561,10 +618,43 @@ def text_gaps(missing):
     return runs
 
 
-def write_file(path, data, filler):
+def write_notes(path, notes):
+    """List the estimated bytes, or remove the list of an earlier run."""
+    runs = []
+    for i, note in enumerate(notes):
+        if note is None:
+            continue
+        if runs and runs[-1][1] == i - 1 and runs[-1][2] == note[0]:
+            runs[-1][1] = i
+            runs[-1][3].append(note[1])
+        else:
+            runs.append([i, i, note[0], [note[1]]])
+    if not runs:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    total = collections.Counter(n[0] for n in notes if n)
+    with open(path, "w") as f:
+        f.write(f"# {sum(total.values())} of {len(notes)} bytes were not "
+                "received but estimated\n"
+                f"# verified {total['verified']}: confirmed by the checksum of "
+                "the block\n"
+                f"# corrected {total['corrected']}: checksum matched after "
+                "changing one or two uncertain bits\n"
+                f"# estimated {total['estimated']}: not confirmed, with the "
+                "expected share of correct bytes\n"
+                "# first-last (decimal offsets, inclusive)\n")
+        for a, b, label, sure in runs:
+            f.write(f"{a}-{b} {label}" + (
+                f" {100 * sum(sure) / len(sure):.0f}%"
+                if label == "estimated" else "") + "\n")
+
+
+def write_file(path, data, filler, notes=()):
     missing = [i for i, v in enumerate(data) if v is None]
     with open(path, "wb") as f:
         f.write(bytes(filler if v is None else v for v in data))
+    write_notes(path + ".estimated.txt", notes)
     with open(path + ".missing.txt", "w") as f:
         f.write(f"# {len(missing)} of {len(data)} bytes were never captured\n"
                 "# first-last (decimal offsets, inclusive)\n")
@@ -573,9 +663,25 @@ def write_file(path, data, filler):
     return len(missing)
 
 
-def write_preview(path, samples, rate):
+def share(data, missing, notes):
+    """'77.0% recovered', or the same split up if bytes were estimated."""
+    n = max(1, len(data))
+    count = collections.Counter(v[0] for v in notes if v)
+    guessed = sum(count.values())
+    text = f"{100 * (1 - (missing + guessed) / n):.1f}% recovered"
+    if guessed:
+        text += (f", {100 * guessed / n:.1f}% estimated (confirmed by checksum:"
+                 f" {100 * (guessed - count['estimated']) / n:.1f}%), "
+                 f"{100 * missing / n:.1f}% missing")
+    return text
+
+
+def write_preview(path, samples, rate, notes=()):
     """8-bit mono WAV with linear interpolation across the gaps."""
     s = list(samples)
+    for i, note in enumerate(notes):
+        if note and note[1] < 0.99:     # a wrong sample is heard as a click
+            s[i] = None
     known = [i for i, v in enumerate(s) if v is not None]
     if not known:
         return
@@ -626,7 +732,7 @@ def write_outputs(blocks, outdir, rate):
             size = None
         else:
             size = int.from_bytes(bytes(p[4:8]), "little")
-        data, n = [], num + 1
+        data, notes, n = [], [], num + 1
         while n <= last and (size is None or len(data) < size):
             b = blocks.get(n)
             if b and len(b[1]) < 255:
@@ -637,16 +743,18 @@ def write_outputs(blocks, outdir, rate):
                     break
                 b = None
             data += b[1] if b else [None] * 255
+            notes += b[3] if b else [None] * 255
             n += 1
         got = len(data)
         if size is not None:
             data = (data + [None] * max(0, size - got))[:size]
+            notes = (notes + [None] * max(0, size - got))[:size]
         safe = "".join(c for c in name if c.isalnum() or c in "._-") or "file"
         path = os.path.join(outdir, safe)
-        miss = write_file(path, data, 0)
+        miss = write_file(path, data, 0, notes)
         print(f"file         : {safe}, {len(data)} bytes"
               f"{' (size field not captured)' if size is None else ''}, "
-              f"{100 * (1 - miss / max(1, len(data))):.1f}% recovered, "
+              f"{share(data, miss, notes)}, "
               f"dated {dos_time(p[8:12])}")
         # WDR .VDB container: 12-byte record header (length first), then a VOC
         # file whose samples start 42 bytes in. Preview the first record only.
@@ -655,19 +763,21 @@ def write_outputs(blocks, outdir, rate):
                 all(v in (None, m) for v, m in magic) and \
                 any(v is not None for v, _ in magic):
             end = 12 + int.from_bytes(bytes(data[:4]), "little") - 1
-            write_preview(path + "_preview.wav", data[54:end], rate)
+            write_preview(path + "_preview.wav", data[54:end], rate,
+                          notes[54:end])
         num, wrote = n, True
     if not wrote:
-        data = []
+        data, notes = [], []
         for n in range(first, last + 1):
             data += blocks[n][1] if n in blocks else [None] * 255
+            notes += blocks[n][3] if n in blocks else [None] * 255
         path = os.path.join(outdir, f"fragment_LBN{first & 255:02X}-"
                                     f"{last & 255:02X}.bin")
-        miss = write_file(path, data, 0x80)
+        miss = write_file(path, data, 0x80, notes)
         print(f"fragment     : no start-of-file block in this clip; wrote "
               f"{len(data)} payload bytes to {path} "
-              f"({100 * (1 - miss / len(data)):.1f}% recovered)")
-        write_preview(path + "_preview.wav", data, rate)
+              f"({share(data, miss, notes)})")
+        write_preview(path + "_preview.wav", data, rate, notes)
 
 
 def main(argv=None):
@@ -683,6 +793,10 @@ def main(argv=None):
                     help="data channel address in hex (default: detect)")
     ap.add_argument("--rate", type=int, default=11025,
                     help="sample rate of the audio previews")
+    ap.add_argument("--estimate", action="store_true",
+                    help="fill gaps from the faint second field (needs numpy)")
+    ap.add_argument("--model", metavar="FILE",
+                    help="model for --estimate (default: models/wdr1995.npz)")
     args = ap.parse_args(argv)
 
     require_ffmpeg()
@@ -692,8 +806,20 @@ def main(argv=None):
     mixes = [parse_mix(v) for v in args.lines.split(",")]
     if len(mixes) != 2 or not all(mixes):
         ap.error("--lines needs exactly two lines")
+    field = None
+    if args.estimate:
+        try:
+            import estimate
+        except ImportError:
+            sys.exit("error: --estimate needs numpy (python -m pip install "
+                     "numpy)")
+        args.model = args.model or estimate.MODEL
+        if not os.path.isfile(args.model):
+            ap.error(f"no such model: {args.model}")
+        field = estimate.FaintField(estimate.Model(args.model), dims[0],
+                                    args.phase, args.bit_width)
     frames = list(read_lines(args.input, dims[0], mixes, args.phase,
-                             args.bit_width))
+                             args.bit_width, field.push if field else None))
     os.makedirs(args.outdir, exist_ok=True)
 
     bad = sum(v is None for f in frames for v in f[::10])
@@ -708,11 +834,11 @@ def main(argv=None):
         print(f"frame drops  : one every {fit[0]:.3f} frames "
               f"({fit[2]} of {fit[3]} observed drops fit)")
     stats = collections.Counter()
-    merger = Merger()
     asm = Assembler(tl, stats)
-    for block in asm.bodies(asm.run()):
-        merger.add(*block)
-    blocks = finish(merger, stats)
+    copies = list(asm.bodies(asm.run()))
+    evidence = estimate_gaps(field, tl, asm, copies) \
+        if field else None
+    blocks = finish(merge(copies), stats, evidence)
     states = collections.Counter(b[2] for b in blocks.values())
     print(f"headers      : {len(tl.anchors)}")
     print(f"blocks       : {len(blocks)}  " +

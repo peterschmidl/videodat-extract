@@ -5,8 +5,14 @@ VBI stream, run main.py on it, and verify the reconstructed file matches.
 
 Encoding is the exact inverse of slicer.slice_line / decode's frame format,
 so a successful round trip exercises both halves of the pipeline.
+
+A second test makes an artificial deinterlaced recording and checks recover.py
+with and without --estimate. It needs ffmpeg, and numpy for --estimate.
 """
 import os
+import random
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -55,6 +61,118 @@ def make_block(adr, sys_, lbn, key, payload):
     pl[:len(payload)] = payload[:length]
     csl, csh = checksum(adr, sys_, lbn, key, pl, length)
     return bytes([0x56, 0xAE, adr, sys_, lbn, key]) + bytes(pl) + bytes([csl, csh])
+
+
+def wdr_stream(content):
+    """The byte stream of a WDR transmission with one file."""
+    def block(number, key, payload, code=8):
+        head = bytes([0x86, 0x80 | ((number + 1) // 4 % 8) << 4 | code,
+                      number & 255, key])
+        body = head + payload.ljust((1 << code) - 1, b"\0")
+        body += (sum(body) & 0xFFFF).to_bytes(2, "little")
+        return b"\x56\xAE" + body
+
+    sof = (bytes(4) + len(content).to_bytes(4, "little") + bytes(4)
+           + b"\x08TEST.BIN")
+    data = [content[i:i + 255] for i in range(0, len(content), 255)]
+    blocks = [block(0, 0, bytes(4) + b"\1\0\2CC", 5), block(1, 2, sof, 5)]
+    blocks += [block(i + 2, 4, d) for i, d in enumerate(data)]
+    blocks += [block(len(blocks), 3, b"", 3), block(len(blocks) + 1, 1, b"", 3)]
+    groups = [blocks[:1], blocks[1:3]] + [blocks[i:i + 4]
+                                          for i in range(3, len(blocks), 4)]
+    return b"".join(b"".join(g) * 2 for g in groups)
+
+
+def deinterlaced_video(stream, path):
+    """Show only the first field of each frame clearly. The second one of the
+    frame before is blended in as weakly as in the 1995 recording."""
+    width, height, noise = 854, 16, random.Random(2)
+    # brightness of rows 0-4: base, two visible lines, two hidden lines
+    rows = [(25, 190, 12, 11, -4), (24, 55, 145, 32, -17),
+            (22, -2, 168, -12, 25), (20, 1, 29, -9, 19), (15, -1, -6, 0, -5)]
+    frames = [stream[i:i + 40].ljust(40, b"\xFF")
+              for i in range(0, len(stream), 40)]
+    cell = [int((x - 31) / 8.02) if x >= 31 else 100 for x in range(width)]
+
+    def line(ten_bytes):
+        bits = []
+        for b in ten_bytes:
+            bits += encode_byte_cells(b)[:9] + [0]      # stop bits are dark
+        bits += [0] * 10
+        v = [bits[min(c, 100)] for c in cell]
+        return [sum(v[max(0, x - 2):x + 3]) / 5 for x in range(width)]
+
+    before = b"\xFF" * 40
+    proc = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
+         "-s", f"{width}x{height}", "-r", "25", "-i", "-", "-c:v", "ffv1",
+         path], stdin=subprocess.PIPE)
+    for now in frames:
+        parts = [line(v) for v in (now[:10], now[10:20],
+                                   before[20:30], before[30:40])]
+        picture = bytearray()
+        for base, *weights in rows:
+            picture += bytes(
+                min(255, max(0, int(base + noise.gauss(0, 4) + sum(
+                    w * v for w, v in zip(weights, column)))))
+                for column in zip(*parts))
+        picture += bytes([20]) * (width * (height - len(rows)))
+        proc.stdin.write(picture)
+        before = now
+    proc.stdin.close()
+    assert proc.wait() == 0, "ffmpeg failed"
+
+
+def read_list(path):
+    """Entries of .missing.txt / .estimated.txt: {offset: label}."""
+    out = {}
+    if os.path.exists(path):
+        for a, b, label in re.findall(r"^(\d+)-(\d+) ?(\w*)",
+                                      open(path).read(), re.M):
+            out.update((i, label) for i in range(int(a), int(b) + 1))
+    return out
+
+
+def test_recover():
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("recover.py test skipped: ffmpeg not found")
+        return
+    try:
+        import numpy
+    except ImportError:
+        numpy = None
+    content = random.Random(1).randbytes(255 * 60)
+    tmp = tempfile.mkdtemp(prefix="vdat_")
+    video = os.path.join(tmp, "clip.mkv")
+    # the lead-in keeps the header of the file out of the missing field
+    deinterlaced_video(b"\xFF" * 5 + wdr_stream(content), video)
+
+    def run(name, *options):
+        outdir = os.path.join(tmp, name)
+        subprocess.run([sys.executable, "recover.py", video, "-o", outdir,
+                        *options], check=True)
+        path = os.path.join(outdir, "TEST.BIN")
+        got = open(path, "rb").read()
+        assert len(got) == len(content), f"{len(got)} bytes"
+        return (got, read_list(path + ".missing.txt"),
+                read_list(path + ".estimated.txt"))
+
+    got, gaps, notes = run("plain")
+    assert gaps and not notes
+    assert all(got[i] == v for i, v in enumerate(content) if i not in gaps)
+    if numpy is None:
+        print("--estimate test skipped: numpy not found")
+        return
+    got, left, notes = run("estimate", "--estimate")
+    # received bytes stay as they are, every other byte is accounted for
+    assert all(got[i] == v for i, v in enumerate(content) if i not in gaps)
+    assert set(left) | set(notes) == set(gaps) and not set(left) & set(notes)
+    assert all(got[i] == content[i] for i, label in notes.items()
+               if label != "estimated"), "confirmed byte is wrong"
+    right = sum(got[i] == content[i] for i in notes)
+    print(f"gaps {len(gaps)}, estimated {len(notes)}, of these correct {right}")
+    assert len(notes) > 0.5 * len(gaps) and right > 0.6 * len(notes)
+    print("SELFTEST PASSED: recover.py with and without --estimate")
 
 
 def main():
@@ -115,3 +233,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    test_recover()
