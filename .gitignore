@@ -16,6 +16,9 @@ venv/
 /out/
 /videodat_out/
 
+# Local scripts for the archive.org packages
+/archive/
+
 # Editors
 .vs/
 .vscode/
