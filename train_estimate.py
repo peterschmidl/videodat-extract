@@ -8,15 +8,23 @@ No original data is needed: every block is sent twice, so many bytes of the
 faint second field are known from the other copy. The recording should be long
 (about half an hour or more) and must show a faint second field; tune.py tells.
 
+With --all-lines, it makes a model that reads all four data lines of a frame.
+This is for captures that were scaled from 576 to 480 rows and still contain
+both fields, but blended together. It starts with a rough guess from the
+brightness levels and then learns from blocks with a correct checksum.
+
 Two sections are kept out of the training: one to choose the best state of the
 network, one for the final, honest accuracy figure. --skip keeps out more.
 
 Needs numpy and PyTorch; a graphics card makes it much faster.
 
-    python train_estimate.py WDR.mp4 -o models/wdr1995.npz
+    python train_estimate.py WDR.mp4 -o models/faint-field.npz
+    python train_estimate.py WDR_6_95.mp4 --all-lines --bit-width 6.155 \\
+        --phase 22.4 -o models/blended-lines.npz
 """
 import argparse
 import collections
+import itertools
 import sys
 import time
 
@@ -25,21 +33,23 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+import estimate
 import recover
-from estimate import HALF, OFFSETS, ROWS, SUB, known_bits
+from estimate import FRAME_BYTES, HALF, OFFSETS, ROWS, SUB, known_bits
 from main import probe_dimensions, require_ffmpeg
 
 
 class Net(nn.Module):
-    def __init__(self, channels, depth):
+    def __init__(self, channels, depth, around=0, lines=2):
         super().__init__()
         c = channels
-        self.first = nn.Conv1d(ROWS * SUB + 10, c, 5, padding=2)
+        self.first = nn.Conv1d(ROWS * SUB * (2 * around + 1) + 10, c, 5,
+                               padding=2)
         self.blocks = nn.ModuleList(nn.Sequential(
             nn.BatchNorm1d(c), nn.ReLU(), nn.Conv1d(c, c, 5, padding=2),
             nn.BatchNorm1d(c), nn.ReLU(), nn.Dropout(0.3), nn.Conv1d(c, c, 1))
             for _ in range(depth))
-        self.last = nn.Conv1d(c, 2, 1)
+        self.last = nn.Conv1d(c, lines, 1)
         self.register_buffer("position", torch.eye(10).repeat(1, 10))
 
     def forward(self, x):
@@ -47,7 +57,7 @@ class Net(nn.Module):
             [x, self.position.expand(len(x), -1, -1)], 1))
         for block in self.blocks:
             h = h + block(h)
-        return self.last(h).reshape(len(x), HALF, 10)[:, :, 1:9]
+        return self.last(h).reshape(len(x), -1, 10)[:, :, 1:9]
 
     def export(self):
         """Weights in the layout estimate.Model expects."""
@@ -75,7 +85,8 @@ class Net(nn.Module):
 class Data:
     """Picture rows and known bits, kept on the training device."""
 
-    def __init__(self, rows, bits, phase, bit_width, device):
+    def __init__(self, rows, bits, phase, bit_width, device, around=0):
+        self.around = around
         self.rows = torch.from_numpy(rows).to(device)
         self.bits = torch.from_numpy(bits).to(device)
         self.phase, self.bit_width = phase, bit_width
@@ -84,7 +95,11 @@ class Data:
 
     def batch(self, idx, vary=False):
         n, dev = len(idx), self.rows.device
-        rows = self.rows[idx].float()
+        # the frames around it are treated like additional picture rows
+        rows = torch.cat([self.rows[(idx + t).clamp(0, len(self.rows) - 1)]
+                          for t in range(-self.around, self.around + 1)],
+                         1).float()
+        count = rows.shape[1]
         phase = torch.full((n, 1), self.phase, device=dev)
         bw = torch.full((n, 1), self.bit_width, device=dev)
         if vary:        # tune.py does not hit the grid exactly
@@ -93,14 +108,14 @@ class Data:
         x = (phase + self.steps * bw).clamp(0, rows.shape[2] - 1.001)
         k = x.long()
         q = (x - k)[:, None]
-        k = k[:, None].expand(-1, ROWS, -1)
+        k = k[:, None].expand(-1, count, -1)
         v = (rows.gather(2, k) * (1 - q) + rows.gather(2, k + 1) * q) / 128 - 1
         if vary:        # brightness, contrast, noise
             gain = 1 + 0.06 * (torch.rand(n, 1, 1, device=dev) - 0.5)
             lift = 0.06 * (torch.rand(n, 1, 1, device=dev) - 0.5)
             v = v * gain + lift + 0.05 * torch.randn_like(v)
-        return v.reshape(n, ROWS, 100, SUB).transpose(2, 3) \
-            .reshape(n, ROWS * SUB, 100)
+        return v.reshape(n, count, 100, SUB).transpose(2, 3) \
+            .reshape(n, count * SUB, 100)
 
 
 def per_frame(logits, bits):
@@ -133,6 +148,207 @@ def test(net, data, idx):
             logits, bits
 
 
+# ----------------------------------------------- all four lines of a frame
+
+def guess_lines(rows, phase, bit_width, height):
+    """First guess of the bits of all four lines, without any training.
+
+    The scaled picture rows are weighted sums of the four data lines, so each
+    of the 16 possible combinations of bits has its own brightness levels. The
+    weights start from the geometry and are then fitted to the recording.
+    Returns bits and margins [frames, 4 lines in broadcast order, 100]."""
+    x = phase + np.arange(100) * bit_width
+    k = x.astype(int)
+    q = (x - k).astype(np.float32)
+    level = (rows[:, :5, k] * (1 - q) + rows[:, :5, k + 1] * q) \
+        .transpose(0, 2, 1)                             # frames, bits, rows
+    codes = np.array(list(itertools.product((0, 1), repeat=4)), np.float32)
+    step = 576 / height
+    some = level[np.random.default_rng(0).integers(0, len(level), 600)] \
+        .reshape(-1, 5)
+    best = None
+    for start in np.arange(-1.5, 1.51, 0.25):           # rows cut off on top
+        centre = (np.arange(5) + 0.5) * step - 0.5 + start
+        weight = np.maximum(0, 1 - np.abs(
+            np.arange(4) - centre[:, None]) / step) * 240 / step
+        base = np.zeros(5)
+        for _ in range(25):
+            want = np.clip(base + codes @ weight.T, 0, 255)
+            far = ((some[:, None] - want) ** 2).sum(2)
+            pick = far.argmin(1)
+            a = np.c_[codes[pick], np.ones(len(some))]
+            fit = np.linalg.lstsq(a, some, rcond=None)[0]
+            weight, base = fit[:4].T, fit[4]
+        # all four lines have to be visible somewhere
+        score = far.min(1).mean() + 1e4 * (weight.max(0) < 20).sum()
+        if best is None or score < best[0]:
+            best = score, weight, base
+    _, weight, base = best
+    print("rows         : shares of the four lines in % (top to bottom)")
+    for r, w in enumerate(weight):
+        print(f"  row {r}      : " + " ".join(f"{100 * v / 255:5.0f}"
+                                             for v in w))
+    want = np.clip(base + codes @ weight.T, 0, 255)
+    bits = np.zeros((len(rows), 4, 100), np.int8)
+    margin = np.zeros((len(rows), 100), np.float32)
+    for a in range(0, len(rows), 1000):
+        far = np.sqrt(((level[a:a + 1000, :, None] - want) ** 2).sum(3))
+        pick = far.argmin(2)
+        bits[a:a + 1000] = codes[pick].transpose(0, 2, 1)
+        low = np.partition(far, 1, 2)
+        margin[a:a + 1000] = low[:, :, 1] - low[:, :, 0]
+    # picture lines 0, 2 are the first field, 1, 3 the second
+    return bits[:, (0, 2, 1, 3)], margin
+
+
+def confirmed_bits(logits):
+    """Bits of all blocks whose checksum is right: [frames, 40, 8], -1 where
+    unknown."""
+    stats = collections.Counter()
+    _, copies, evidence, at = recover.read_all_lines(logits, stats)
+    blocks = recover.finish(recover.merge(copies), stats, evidence, full=True)
+    good = {n for n, b in blocks.items() if b[2] in ("verified", "corrected")}
+    print(f"blocks       : {len(good)} of {len(blocks)} have a correct "
+          "checksum", flush=True)
+    value = np.full((len(logits), FRAME_BYTES), -1, np.int16)
+    for number, _, _, where in copies:
+        if number in good and len(where) == len(blocks[number][1]) + 8:
+            body = blocks[number][1]
+            for i, pos in enumerate(where[6:-2]):
+                t, k = divmod(pos, FRAME_BYTES)
+                if t in at:
+                    value[at[t], k] = body[i]
+    bits = (value[..., None] >> np.arange(8) & 1).astype(np.int8)
+    bits[value < 0] = -1
+    return bits, len(good), len(blocks)
+
+
+def fit_lines(net, data, train, minutes, weight=None):
+    """Train on data.bits (-1 = unknown) of the given frames."""
+    opt = torch.optim.AdamW(net.parameters(), 2e-3, weight_decay=0.05)
+    start, step = time.time(), 0
+    while (done := (time.time() - start) / (60 * minutes)) < 1:
+        for g in opt.param_groups:
+            g["lr"] = 3e-3 * min(1, step / 300) * max(
+                0.01, np.cos(done * np.pi / 2) ** 2)
+        net.train()
+        idx = train[torch.randint(len(train), (192,), device=train.device)]
+        bits = data.bits[idx]
+        mask = (bits >= 0).float()
+        if weight is not None:
+            mask = mask * weight[idx]
+        loss = F.binary_cross_entropy_with_logits(
+            net(data.batch(idx, vary=True)), bits.clamp(0).float(),
+            reduction="none")
+        loss = (loss * mask).sum() / mask.sum().clamp(min=1)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        step += 1
+    net.eval()
+
+
+def read_frames(net, data):
+    idx = torch.arange(len(data.rows), device=data.rows.device)
+    with torch.no_grad():
+        return torch.cat([net(data.batch(i)) for i in idx.split(512)])
+
+
+def line_errors(logits, bits, frames):
+    """Share of wrong bits for each of the four lines."""
+    bits, logits = bits[frames], logits[frames]
+    wrong = ((logits > 0) != (bits == 1)) & (bits >= 0)
+    shape = len(frames), 4, 80
+    return (wrong.reshape(shape).sum((0, 2))
+            / (bits >= 0).reshape(shape).sum((0, 2)).clamp(min=1)).tolist()
+
+
+def train_all_lines(args, width, height, device):
+    recover.check_grid(width, args.phase, args.bit_width)
+    rows = np.stack([top_rows(buf, width, args.first_row) for buf in
+                     recover.read_rows(args.input, width,
+                                       args.first_row + ROWS)])
+    n = len(rows)
+    signal = estimate.has_signal(rows, args.phase, args.bit_width)
+    print(f"frames       : {n}, with data lines: {signal.sum()}")
+    if signal.sum() < 5000:
+        sys.exit("not enough data in this recording")
+    val, final = np.zeros(n, bool), np.zeros(n, bool)
+    val[int(n * .45):int(n * .50)] = True
+    final[int(n * .68):int(n * .80)] = True
+
+    def frames(mask):
+        return torch.from_numpy(np.where(mask & signal)[0]).to(device)
+
+    def network():
+        return Net(args.channels, args.depth, args.around, 4).to(device)
+
+    def without_signal(logits):
+        logits[torch.from_numpy(~signal).to(device)] = 0
+        return logits
+
+    # 1. learn from the guess. The last line is left out: it is a mixture of
+    # two frames, so its guess is often wrong. The other copy covers it.
+    bits, margin = guess_lines(rows, args.phase, args.bit_width, height)
+    guess = (1 - bits.reshape(n, FRAME_BYTES, 10)[:, :, 1:9]).astype(np.int8)
+    guess[:, 30:] = -1
+    sure = np.repeat(margin[:, None] > 12, 4, 1) \
+        .reshape(n, FRAME_BYTES, 10)[:, :, 1:9]
+    guess[~sure] = -1
+    data = Data(rows, guess, args.phase, args.bit_width, device, args.around)
+    del bits, margin, sure, guess
+    net = network()
+    fit_lines(net, data, frames(~val & ~final), args.minutes * 0.15)
+    logits = without_signal(read_frames(net, data))
+    logits[:, 30:] = 0
+
+    # 2. learn from blocks with a correct checksum, which grow in number
+    for share in (0.25, 0.6):
+        bits, good, total = confirmed_bits(logits.cpu().numpy())
+        if good < 100:
+            sys.exit("the lines cannot be separated: too few blocks are "
+                     "confirmed by their checksum")
+        data.bits = torch.from_numpy(bits).to(device)
+        known = (bits >= 0).any((1, 2))
+        net = network()
+        fit_lines(net, data, frames(known & ~val & ~final),
+                  args.minutes * share)
+        logits = read_frames(net, data)
+        # certainty of each line: makes "90 % sure" come true in 90 % of cases
+        use = frames(known & val)
+        certainty = []
+        for line in range(4):
+            part = slice(10 * line, 10 * line + 10)
+            true, odds = data.bits[use][:, part], logits[use][:, part]
+            sign = torch.where(true == 1, 1.0, -1.0) * odds
+            certainty.append(min(np.arange(0.3, 1.55, 0.05), key=lambda c:
+                                 F.softplus(-sign[true >= 0] * c)
+                                 .mean().item()))
+        scale = torch.tensor(certainty, device=device, dtype=torch.float32)
+        logits = without_signal(
+            logits * scale.repeat_interleave(10)[None, :, None])
+        wrong = line_errors(logits, data.bits, frames(known & final))
+        print("wrong bits   : " + ", ".join(
+            f"{100 * v:.3f}%" for v in wrong)
+            + " in the four lines (unseen frames)", flush=True)
+    confirmed_bits(logits.cpu().numpy())
+    save(args, net, np.array(certainty, np.float32), 1 - np.mean(wrong),
+         "all")
+
+
+def save(args, net, certainty, score, lines):
+    arrays = {k: v.astype(np.float16) for k, v in net.export().items()}
+    np.savez_compressed(args.output, certainty=certainty, lines=lines,
+                        score=np.float32(score), **arrays)
+    print(f"model        : {args.output}")
+
+
+def top_rows(buf, width, first):
+    """The picture rows that the network sees."""
+    return np.frombuffer(buf, np.uint8, ROWS * width, first * width) \
+        .reshape(ROWS, width)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Train a model for recover.py --estimate.")
@@ -142,12 +358,20 @@ def main(argv=None):
     ap.add_argument("--bit-width", type=float, default=8.02)
     ap.add_argument("--phase", type=float, default=35.0)
     ap.add_argument("--adr", type=lambda v: int(v, 16))
+    ap.add_argument("--first-row", type=int, default=0, metavar="N",
+                    help="picture row where the data lines begin (default: 0)")
     ap.add_argument("--minutes", type=float, default=10,
                     help="training time (default: 10)")
     ap.add_argument("--skip", default="", metavar="FIRST-LAST",
                     help="more frames to keep out, e.g. of a test clip")
+    ap.add_argument("--all-lines", action="store_true",
+                    help="read all four lines of a frame (scaled captures "
+                         "that still contain both fields)")
     ap.add_argument("--channels", type=int, default=128)
     ap.add_argument("--depth", type=int, default=6)
+    ap.add_argument("--around", type=int, default=2,
+                    help="frames before and after that a model for all lines "
+                         "looks at (default: 2)")
     args = ap.parse_args(argv)
 
     require_ffmpeg()
@@ -156,13 +380,16 @@ def main(argv=None):
         ap.error("cannot probe input")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(0)
+    if args.all_lines:
+        train_all_lines(args, *dims, device)
+        return 0
 
     rows = []
     mixes = [recover.parse_mix(v) for v in args.lines.split(",")]
     frames = list(recover.read_lines(
         args.input, dims[0], mixes, args.phase, args.bit_width,
-        lambda buf: rows.append(np.frombuffer(buf, np.uint8, ROWS * dims[0])
-                                .reshape(ROWS, dims[0]))))
+        lambda buf: rows.append(top_rows(buf, dims[0], args.first_row)),
+        args.first_row + ROWS))
     recover.DATA_ADR = args.adr if args.adr is not None \
         else recover.detect_adr(frames)
     timeline = recover.Timeline(frames)
@@ -234,10 +461,7 @@ def main(argv=None):
     said = torch.sigmoid(logits.abs() * best[2]).mean().item()
     print(f"final test   : {100 * score:.2f}% of bits right on unseen frames "
           f"(the model expects {100 * said:.2f}%)")
-    arrays = {k: v.astype(np.float16) for k, v in net.export().items()}
-    np.savez_compressed(args.output, certainty=np.float32(best[2]),
-                        lines=args.lines, score=np.float32(score), **arrays)
-    print(f"model        : {args.output}")
+    save(args, net, np.float32(best[2]), score, args.lines)
     return 0
 
 

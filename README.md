@@ -16,6 +16,7 @@ still contains those lines and recovers the data.
 |---|---|
 | Every VideoDat line survives, in order (both fields, no dropped frames) | `main.py` |
 | Deinterlaced and/or frame-rate converted video, e.g. a typical MP4 | `recover.py`, usually with `--estimate` |
+| Both fields are there, but the picture was scaled to 480 rows (e.g. 640x480), so neighbouring data lines are blended | `recover.py` with `--estimate` and a model that separates the lines |
 
 Not sure? Run `tune.py` first. It analyses the video and prints the right
 command with all settings:
@@ -31,7 +32,8 @@ copies of each block, and reports exactly which bytes were never captured.
 
 With `--estimate`, `recover.py` also fills gaps from the faint remains of the
 second field, if the video still contains them. These bytes are estimates and
-are listed separately. `tune.py` suggests the option when it makes sense.
+are listed separately. `tune.py` suggests the option when it makes sense. It
+also tells you which model to use if the data lines are blended.
 
 If the recovered files include a `.VDB`, `extract_vdb.py` unpacks it. It is an
 electronic magazine with pages, texts, pictures and sounds:
@@ -177,6 +179,9 @@ gaps (needs numpy). Without it, only bytes that were really received are used.
 
 A complete recording has four different data lines per frame (two fields with
 two lines each) and correct checksums; a deinterlaced one has only two lines.
+With three or more lines but wrong checksums, the lines are probably blended.
+`tune.py` then tries the included models and recommends one if it produces
+correct checksums.
 If the recording starts without a data signal, raise `--max-frames` (default
 600).
 
@@ -217,7 +222,8 @@ python recover.py capture.mp4 -o out
 | `--adr 86` | address of the data channel in hex (default: detected) |
 | `--rate 11025` | sample rate of the audio previews |
 | `--estimate` | fill gaps from the faint second field |
-| `--model FILE` | model for `--estimate` (default: `models/wdr1995.npz`) |
+| `--model FILE` | model for `--estimate` (default: `models/faint-field.npz`) |
+| `--first-row N` | picture row where the data lines begin, for `--estimate` (default: 0, the top row) |
 
 The defaults fit an 854x474 capture whose data sits in rows 0 and 2.
 
@@ -251,6 +257,35 @@ recording (a graphics card helps):
 python train_estimate.py capture.mp4 --lines 0,2 --bit-width 8.02 --phase 35 -o models/mine.npz
 python recover.py capture.mp4 --estimate --model models/mine.npz -o out
 ```
+
+## Blended lines (scaled recordings)
+
+If a picture with both fields is scaled from 576 to 480 rows, each of the top
+rows shows a mixture of two data lines. None of them can be read directly with
+certainty, but together they still contain almost everything. A model that
+reads all four lines at once separates them again:
+
+```sh
+python recover.py capture.mp4 --bit-width 6.155 --phase 22.4 --estimate --model models/blended-lines.npz -o out
+```
+
+`--lines` is not used here. If there are other picture rows above the data,
+`--first-row` says where the data begins; `tune.py` adds it to the command when
+it is needed. The width of the picture does not matter.
+
+Bytes that the model reads with at least 99.9 % certainty count as received; all
+others are listed in `<file>.estimated.txt` as described above. If too few
+blocks have a correct checksum, `recover.py` says that the model does not fit
+and writes no files.
+
+To make such a model for another long recording:
+
+```sh
+python train_estimate.py capture.mp4 --all-lines --bit-width 6.155 --phase 22.4 -o models/mine.npz
+```
+
+The training needs no finished example. It starts with a rough guess from the
+brightness levels and then learns from the blocks whose checksum is correct.
 
 ## Usage: `extract_vdb.py`
 
@@ -329,6 +364,39 @@ are packed more tightly.
 Guaranteed complete files still need a capture with **both fields intact**, i.e.
 interlaced and at the original 25 fps.
 
+## Worked example: a recording with blended lines
+
+A 642x480 h264 MP4 (45 minutes, 25 fps) of the WDR Computerclub broadcast of
+June 1995 still contains both fields, but the picture was scaled from 576 to
+480 rows. `tune.py` finds three different data lines, none with a correct
+checksum, and recommends the model `blended-lines.npz`:
+
+```sh
+python recover.py WDR_6_95.mp4 --bit-width 6.155 --phase 22.4 --estimate --model models/blended-lines.npz -o out
+python extract_vdb.py out/WDRCC-06.VDB
+```
+
+The checksum confirms 93.6 % of all blocks. The transmission is named `WDRCC-06`
+and dated 17 June 1995:
+
+| File | Size | Received | Estimated | Still missing |
+|---|---|---|---|---|
+| `WDRCC-06.VDB` | 836,176 bytes | 98.6 % | 0.8 % | 0.6 % |
+| `WDRCC-06.IDX` (written as `WDRCC-0_____`) | 336 bytes | 56.0 % | 7.1 % | 36.9 % |
+| `WDRCC-06.EXE` | 229,025 bytes | 95.3 % | 3.0 % | 1.7 % |
+
+The last of the four lines is the weak spot: the conversion also mixed it with
+the frame before, so about 13 % of its bits are read wrongly (below 0.02 % in the
+other three). Because each block is sent twice at different positions, the
+other copy usually fills in. The model was trained on this same recording; these
+error rates come from frames that were kept out of the training.
+
+From this `.VDB`, `extract_vdb.py` restores 36 pages, 49 texts, 14 pictures, a
+document, a sound and a piece of music. Only 65 of about 27,500 characters in
+the texts are missing, and at least 96 % of the pixels of every picture could be
+read. The `.EXE` is a compressed archive, so even its few wrong bytes will
+probably keep it from unpacking.
+
 ## Known limitations
 
 - `recover.py` does not yet handle transmissions made of many small files. A
@@ -348,8 +416,8 @@ interlaced and at the original 25 fps.
   entries, monochrome pictures on pages and older picture formats are only
   supported as far as the format description goes.
 - `main.py` has only been tested with synthetic signals so far, because no
-  complete real recording was available. `selftest.py` does not cover
-  `tune.py`.
+  complete real recording was available. `selftest.py` covers `tune.py` only
+  for recordings with blended lines.
 
 ## Files
 
@@ -358,13 +426,19 @@ interlaced and at the original 25 fps.
 - `decode.py`: byte-level block decoder + file reconstruction
   (`Work_VideoDat`, `Blockaustausch`, `DecodeBlockz`, …); a faithful port.
 - `main.py`: CLI, ffmpeg frame reader, dual output.
-- `recover.py`: gap-aware decoder for deinterlaced / frame-converted captures.
-- `estimate.py`: reads the faint second field for `recover.py --estimate`.
+- `recover.py`: gap-aware decoder for deinterlaced, frame-converted and scaled
+  captures.
+- `estimate.py`: reads the faint second field, or all four blended lines, for
+  `recover.py --estimate`.
 - `models/`: trained models for `estimate.py`.
+  - `faint-field.npz` reads a faint second field (trained on the March 1995
+    recording, 854x474).
+  - `blended-lines.npz` separates blended lines (trained on the June 1995
+    recording, 642x480).
 - `train_estimate.py`: makes a model from a long recording.
 - `extract_vdb.py`: unpacks a `.VDB` database and rebuilds its pages.
 - `tune.py`: analyses a capture and suggests the tool and its settings.
-- `selftest.py`: tests `main.py`, `recover.py` and `extract_vdb.py` with
+- `selftest.py`: tests `main.py`, `recover.py`, `tune.py` and `extract_vdb.py` with
   generated signals and files.
 
 ## Provenance

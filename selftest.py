@@ -9,8 +9,12 @@ so a successful round trip exercises both halves of the pipeline.
 A second test makes an artificial deinterlaced recording and checks recover.py
 with and without --estimate. It needs ffmpeg, and numpy for --estimate.
 
-A third test packs a small database and checks extract_vdb.py with an intact
-and a damaged copy of it. It needs numpy.
+A third test makes a recording with blended lines, as scaling from 576 to 480
+rows does, and checks tune.py and recover.py with the model for all lines. It
+needs ffmpeg and numpy.
+
+The last tests pack pictures and a small database and check extract_vdb.py with
+intact and damaged copies of them. They need numpy.
 """
 import os
 import random
@@ -92,13 +96,34 @@ def wdr_stream(content):
 def deinterlaced_video(stream, path):
     """Show only the first field of each frame clearly. The second one of the
     frame before is blended in as weakly as in the 1995 recording."""
-    width, height, noise = 854, 16, random.Random(2)
     # brightness of rows 0-4: base, two visible lines, two hidden lines
     rows = [(25, 190, 12, 11, -4), (24, 55, 145, 32, -17),
             (22, -2, 168, -12, 25), (20, 1, 29, -9, 19), (15, -1, -6, 0, -5)]
+    write_video(stream, path, 854, 8.02, 31, rows,
+                lambda now, before: (now[:10], now[10:20],
+                                     before[20:30], before[30:40]))
+
+
+def blended_video(stream, path, above=0):
+    """Both fields, scaled to 480 rows: each row shows two data lines. The last
+    line is a mixture of two frames, as in the recording of June 1995.
+    above: empty picture rows above the data."""
+    # brightness of rows 0-3: base, the four lines from top to bottom, and the
+    # last line of the frame before
+    rows = [(11, 186, 44, 0, 0, 0), (12, 0, 158, 75, 0, 0),
+            (9, 0, 0, 143, 32, 32), (3, 0, 0, 0, 19, 19)]
+    write_video(stream, path, 642, 6.155, 19.4, rows,
+                lambda now, before: (now[:10], now[20:30], now[10:20],
+                                     now[30:40], before[30:40]), above)
+
+
+def write_video(stream, path, width, bit_width, start, rows, pick, above=0):
+    """rows: base brightness and weights of the lines that pick() returns."""
+    height, noise = 16, random.Random(2)
     frames = [stream[i:i + 40].ljust(40, b"\xFF")
               for i in range(0, len(stream), 40)]
-    cell = [int((x - 31) / 8.02) if x >= 31 else 100 for x in range(width)]
+    cell = [int((x - start) / bit_width) if x >= start else 100
+            for x in range(width)]
 
     def line(ten_bytes):
         bits = []
@@ -114,15 +139,14 @@ def deinterlaced_video(stream, path):
          "-s", f"{width}x{height}", "-r", "25", "-i", "-", "-c:v", "ffv1",
          path], stdin=subprocess.PIPE)
     for now in frames:
-        parts = [line(v) for v in (now[:10], now[10:20],
-                                   before[20:30], before[30:40])]
-        picture = bytearray()
+        parts = [line(v) for v in pick(now, before)]
+        picture = bytearray([20]) * (width * above)
         for base, *weights in rows:
             picture += bytes(
                 min(255, max(0, int(base + noise.gauss(0, 4) + sum(
                     w * v for w, v in zip(weights, column)))))
                 for column in zip(*parts))
-        picture += bytes([20]) * (width * (height - len(rows)))
+        picture += bytes([20]) * (width * (height - above - len(rows)))
         proc.stdin.write(picture)
         before = now
     proc.stdin.close()
@@ -179,6 +203,50 @@ def test_recover():
     print(f"gaps {len(gaps)}, estimated {len(notes)}, of these correct {right}")
     assert len(notes) > 0.5 * len(gaps) and right > 0.6 * len(notes)
     print("SELFTEST PASSED: recover.py with and without --estimate")
+
+
+def test_blended():
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        print("test of blended lines skipped: numpy not found")
+        return
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("test of blended lines skipped: ffmpeg not found")
+        return
+    for above in (0, 2):
+        check_blended(above)
+    print("SELFTEST PASSED: recover.py with blended lines")
+
+
+def check_blended(above):
+    content = random.Random(4).randbytes(255 * 60)
+    tmp = tempfile.mkdtemp(prefix="vdat_")
+    video = os.path.join(tmp, "clip.mkv")
+    blended_video(b"\xFF" * 5 + wdr_stream(content), video, above)
+    text = subprocess.run([sys.executable, "tune.py", video], check=True,
+                          stdout=subprocess.PIPE, text=True).stdout
+    print(text)
+    found = re.search(r"recover\.py .*--bit-width (\S+) --phase (\S+) "
+                      r"--estimate --model [\"']?([^\"' ]+)[\"']? "
+                      r"(?:--first-row (\d+) )?-o", text)
+    assert found, "tune.py does not recognise the blended lines"
+    assert int(found[4] or 0) == above, "wrong row"
+    outdir = os.path.join(tmp, "out")
+    subprocess.run([sys.executable, "recover.py", video, "-o", outdir,
+                    "--bit-width", found[1], "--phase", found[2], "--estimate",
+                    "--model", found[3], "--first-row", found[4] or "0"],
+                   check=True)
+    path = os.path.join(outdir, "TEST.BIN")
+    got = open(path, "rb").read()
+    assert len(got) == len(content), f"{len(got)} bytes"
+    left = read_list(path + ".missing.txt")
+    notes = read_list(path + ".estimated.txt")
+    sure = [i for i in range(len(content))
+            if i not in left and notes.get(i) != "estimated"]
+    wrong = sum(got[i] != content[i] for i in sure)
+    print(f"confirmed {len(sure)} of {len(content)}, wrong {wrong}")
+    assert len(sure) > 0.9 * len(content) and not wrong
 
 
 def main():
@@ -258,7 +326,7 @@ def pack_row(row):
             pairs += 1
         if row[i] in (0, 255) and run > 2:
             flush()
-            run = min(run, 127 if row[i] == 0 else 126)
+            run = min(run, 127)
             out += bytes([run if row[i] == 0 else 0x80 + run])
             i += run
         elif pairs > 3:
@@ -273,8 +341,9 @@ def pack_row(row):
     return out
 
 
-def pack_picture(pixels, planes, palette=b""):
-    """pixels: rows of colour numbers -> picture record."""
+def pack_picture(pixels, planes, palette=b"", extra=None):
+    """pixels: rows of colour numbers -> picture record. extra: says for each
+    row of an even number of pixels whether it gets an additional one."""
     width, height = len(pixels[0]), len(pixels)
     out, before, again = b"", None, 0
     packed = []
@@ -289,6 +358,9 @@ def pack_picture(pixels, planes, palette=b""):
                         for x in range(0, len(padded), 8))
         packed.append(row)
     for k, row in enumerate(packed):
+        if extra:
+            out += pack_row(row) + (b"\x80\x01\xE8" if extra(k) else b"")
+            continue
         if row == before:
             continue
         before, again = row, 0
@@ -361,6 +433,40 @@ def read_png(path):
             for y in range(height)]
 
 
+def test_row_lengths():
+    """Photos with an additional pixel in no, in some and in all rows."""
+    try:
+        import numpy as np
+    except ImportError:
+        print("test of row lengths skipped: numpy not found")
+        return
+    import extract_vdb
+
+    class Damaged:
+        pass
+
+    rnd = random.Random(5)
+    photo = [[16 + (x + 2 * y + rnd.randrange(9)) % 230 for x in range(300)]
+             for y in range(70)]
+    for name, extra in (("no", lambda k: False), ("some", lambda k: k % 3),
+                        ("all", lambda k: True)):
+        data = bytearray(pack_picture(photo, 255, bytes(720), extra))
+        sure = np.ones(len(data))
+        for at in range(800, len(data) - 8, 400):
+            data[at:at + 5], sure[at:at + 5] = bytes(5), 0
+        for share in (sure, np.ones(len(data))):
+            record = Damaged()
+            record.sure = share
+            record.data = bytes(data) if share is sure else pack_picture(
+                photo, 255, bytes(720), extra)
+            got = extract_vdb.Picture(record).image
+            right = (got == np.array(photo)).mean()
+            print(f"additional pixel in {name} rows"
+                  f"{', damaged' if share is sure else ''}: {right:.1%} right")
+            assert right > 0.9 if share is sure else right == 1
+    print("SELFTEST PASSED: extract_vdb.py with different row lengths")
+
+
 def test_database():
     try:
         import numpy                                            # noqa: F401
@@ -430,4 +536,6 @@ def test_database():
 if __name__ == "__main__":
     main()
     test_recover()
+    test_blended()
+    test_row_lengths()
     test_database()

@@ -16,14 +16,22 @@ A model only fits recordings that were converted in the same way as the one it
 was trained on. recover.py tests that: each block is sent twice, so for many
 faint bytes the true value is known from the other copy.
 
+A second kind of model reads all four data lines of a frame. It is meant for
+captures that were scaled from 576 to 480 rows after both fields were put
+together: neighbouring data lines then share a picture row, and the last line
+is a mixture of two frames. Such a model also looks at the frames before and
+after.
+
 Needs numpy. Models are made with train_estimate.py.
 """
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+THREADS = min(8, os.cpu_count() or 1)
 MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                     "models", "wdr1995.npz")
+                     "models", "faint-field.npz")
 ROWS = 8                        # picture rows the network looks at
 SUB = 8                         # samples per bit
 FRAME_BYTES, HALF = 40, 20      # per frame sent / per field
@@ -32,6 +40,7 @@ MIN_FIT = 0.85                  # known bits a fitting model gets right
 MIN_BYTE = 0.5                  # less certain bytes stay missing
 MIN_CONTROL = 0.95              # same for the bytes that steer the decoder
 MIN_PROOF = 0.99                # certainty needed to trust a checksum match
+CLEAR = 0.999                   # a byte read this well counts as received
 
 
 def sample_grid(phase, bit_width):
@@ -59,6 +68,10 @@ class Model:
                       if z[k].dtype.kind == "f"}
             self.lines = str(z["lines"])
         self.depth = sum(k.startswith("conv5_") for k in self.w)
+        # reads all four lines, not only the two of the faint field
+        self.full = self.w["out_w"].shape[1] == 4
+        # frames it looks at before and after the current one
+        self.around = (self.w["in_w"].shape[0] // 5 - 10) // (2 * ROWS * SUB)
         self.position = np.tile(np.eye(10, dtype=np.float32), (10, 1))
 
     @staticmethod
@@ -70,11 +83,25 @@ class Model:
         return wide @ weight + bias
 
     def __call__(self, rows, phase, bit_width):
-        """Log odds for 'bit is 1': [frames, 20 bytes, 8 bits LSB first]."""
+        """Log odds for 'bit is 1': [frames, 20 or 40 bytes, 8 bits LSB first].
+
+        rows has to contain the frames around the wanted ones as well."""
+        # numpy frees the interpreter lock while it calculates, so threads
+        # really run side by side (some builds of it use only one core)
+        step, extra = 32, 2 * self.around
+        parts = [rows[a:a + step + extra]
+                 for a in range(0, len(rows) - extra, step)]
+        with ThreadPoolExecutor(THREADS) as pool:
+            return np.concatenate(list(pool.map(
+                lambda part: self.read(part, phase, bit_width), parts)))
+
+    def read(self, rows, phase, bit_width):
         w = self.w
         x = resample(rows, phase, bit_width)
+        n = len(x) - 2 * self.around
         x = np.concatenate(
-            [x, np.broadcast_to(self.position, (len(x), 100, 10))], 2)
+            [x[i:i + n] for i in range(2 * self.around + 1)]
+            + [np.broadcast_to(self.position, (n, 100, 10))], 2)
         h = self.conv5(x, w["in_w"], w["in_b"])
         for i in range(self.depth):
             t = np.maximum(h * w[f"scale5_{i}"] + w[f"shift5_{i}"], 0)
@@ -82,32 +109,73 @@ class Model:
             t = np.maximum(t * w[f"scale1_{i}"] + w[f"shift1_{i}"], 0)
             h = h + t @ w[f"conv1_{i}"] + w[f"bias1_{i}"]
         out = (h @ w["out_w"] + w["out_b"]) * w["certainty"]
-        return out.transpose(0, 2, 1).reshape(-1, HALF, 10)[:, :, 1:9]
+        return out.transpose(0, 2, 1).reshape(n, -1, 10)[:, :, 1:9]
+
+
+def has_signal(rows, phase, bit_width):
+    """Which frames show data: start bits are bright, stop bits are dark."""
+    x = phase + np.arange(100) * bit_width
+    v = rows[:, :, np.clip(np.round(x).astype(int), 0, rows.shape[2] - 1)] \
+        .astype(np.float32)
+    return (v[:, :, 0::10].mean(2) - v[:, :, 9::10].mean(2)).max(1) > 60
 
 
 class FaintField:
-    """Collects the picture rows frame by frame and reads them in batches."""
+    """Collects the picture rows frame by frame and reads them in batches.
 
-    def __init__(self, model, width, phase, bit_width):
+    first: picture row where the data lines begin. push() needs the top
+    `rows` rows of each frame."""
+
+    def __init__(self, model, width, phase, bit_width, first=0):
         self.model, self.width = model, width
         self.grid = phase, bit_width
+        self.first, self.rows = first, first + ROWS
         self.batch, self.parts = [], []
 
     def push(self, buf):
-        self.batch.append(np.frombuffer(
-            buf, np.uint8, ROWS * self.width).reshape(ROWS, self.width))
-        if len(self.batch) == 256:
+        row = np.frombuffer(buf, np.uint8, ROWS * self.width,
+                            self.first * self.width).reshape(ROWS, self.width)
+        if not self.batch:
+            self.batch = [row] * self.model.around
+        self.batch.append(row)
+        if len(self.batch) == 256 + 2 * self.model.around:
             self.flush()
 
     def flush(self):
-        if self.batch:
-            self.parts.append(self.model(np.stack(self.batch), *self.grid))
-            self.batch = []
+        """Read all frames whose neighbours are known."""
+        around = self.model.around
+        if len(self.batch) <= 2 * around:
+            return
+        rows = np.stack(self.batch)
+        out = self.model(rows, *self.grid)
+        if self.model.full:
+            out[~has_signal(rows[around:len(rows) - around], *self.grid)] = 0
+        self.parts.append(out)
+        self.batch = self.batch[len(self.batch) - 2 * around:]
 
     def logits(self):
-        self.flush()
+        if self.batch:
+            self.batch += [self.batch[-1]] * self.model.around
+            self.flush()
+            self.batch = []
         return np.concatenate(self.parts) if self.parts \
-            else np.zeros((0, HALF, 8), np.float32)
+            else np.zeros((0, FRAME_BYTES if self.model.full else HALF, 8),
+                          np.float32)
+
+
+def values(logits):
+    """(most likely byte, its certainty) for log odds [..., 8]."""
+    best = ((logits > 0) << np.arange(8)).sum(-1)
+    sure = np.exp(-np.logaddexp(0, -np.abs(logits.astype(float))).sum(-1))
+    return best, sure
+
+
+def clear_bytes(logits):
+    """What a model for all lines read beyond doubt, in the form of
+    recover.read_lines(): 40 values per frame, None where uncertain."""
+    best, sure = values(logits)
+    return [[v if ok else None for v, ok in zip(a, b)]
+            for a, b in zip(best.tolist(), (sure >= CLEAR).tolist())]
 
 
 # --------------------------------------------------------------- placement
@@ -168,12 +236,13 @@ def place(logits, slots, truth):
 def collect(logits, where, copies):
     """Add up the evidence of all copies: {block: {index: 8 log odds}}."""
     out = {}
+    first = FRAME_BYTES - logits.shape[1]
     for number, _, _, positions in copies:
         block = out.setdefault(number, {})
         for i, pos in enumerate(positions):
             t, k = divmod(pos, FRAME_BYTES)
-            if k >= HALF and t in where:
-                v = logits[where[t], k - HALF].astype(float)
+            if k >= first and t in where:
+                v = logits[where[t], k - first].astype(float)
                 block[i] = block[i] + v if i in block else v
     return out
 
@@ -224,7 +293,8 @@ def prove(body, spots, odds):
                 best = max(best, (sure * ratio[a] * ratio[b], (a, b)))
     if best[0] < 1e-12:
         return None
-    if best[0] < MIN_PROOF * match_chance(steps, flips, -err):
+    if best[0] < MIN_PROOF and \
+            best[0] < MIN_PROOF * match_chance(steps, flips, -err):
         return None
     body = list(body)
     for j in best[1]:
@@ -261,3 +331,16 @@ def fill(body, evidence):
         else:
             notes[i] = "estimated", certainty
     return out, notes
+
+
+def drop_clear(body, notes, evidence):
+    """Bytes that were read beyond doubt count as received, not as estimated
+    (for models that read all lines)."""
+    notes = list(notes)
+    spots = [i for i, n in enumerate(notes) if n and i in evidence]
+    if spots:
+        best, sure = values(np.array([evidence[i] for i in spots]))
+        for i, v, p in zip(spots, best, sure):
+            if p >= CLEAR and v == body[i]:
+                notes[i] = None
+    return notes

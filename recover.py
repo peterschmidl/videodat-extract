@@ -32,10 +32,16 @@ With --estimate, gaps are filled from the faint remains of the second field
 (see estimate.py). Every byte filled in that way is listed in
 <name>.estimated.txt.
 
-    python recover.py sample.mp4 -o out
-    python recover.py sample.mp4 -o out --estimate
+Some captures still hold both fields, but blended together because the picture
+was scaled to 480 rows. With --estimate and a model made for them, all four data
+lines of each frame are read; --lines is not used then.
+
+    python recover.py capture.mp4 -o out
+    python recover.py capture.mp4 -o out --estimate
     python recover.py WDR_1999.mp4 -o out --bit-width 6.0 --phase 35.5 \\
         --lines "0*0.3+1,2+3*0.8-1*0.15"
+    python recover.py WDR_6_95.mp4 -o out --bit-width 6.155 --phase 22.4 \\
+        --estimate --model models/blended-lines.npz
 """
 
 import argparse
@@ -84,19 +90,8 @@ def parse_mix(spec):
     return mix
 
 
-def read_lines(path, width, mixes, phase, bit_width, tap=None):
-    """Yield per frame a list of 20 byte values (None where a line is bad).
-
-    Each data line is a weighted mix of image rows: vertical scaling spreads a
-    broadcast line over neighbouring rows, and the mix undoes that.
-    tap: is called with the top rows of each frame (at least eight)."""
-    nrows = max(max(m) for m in mixes) + 1
-    if tap:
-        nrows = max(nrows, 8)
-    cells = [phase + i * bit_width for i in range(100)]
-    grid = [(int(x), x - int(x)) for x in cells]
-    if grid[-1][0] + 1 >= width:
-        sys.exit("bit grid is wider than the picture: check --phase/--bit-width")
+def read_rows(path, width, nrows):
+    """Yield the top rows of each frame as 8-bit gray values."""
     # passthrough: ffmpeg's default would insert/drop frames to even out pts
     proc = subprocess.Popen(
         ["ffmpeg", "-v", "error", "-i", path, "-an",
@@ -107,6 +102,30 @@ def read_lines(path, width, mixes, phase, bit_width, tap=None):
         buf = proc.stdout.read(size)
         if len(buf) < size:
             break
+        yield buf
+    proc.stdout.close()
+    if proc.wait():
+        sys.exit("ffmpeg failed")
+
+
+def check_grid(width, phase, bit_width):
+    if int(phase + 99 * bit_width) + 1 >= width:
+        sys.exit("bit grid is wider than the picture: check --phase/--bit-width")
+
+
+def read_lines(path, width, mixes, phase, bit_width, tap=None, tap_rows=8):
+    """Yield per frame a list of 20 byte values (None where a line is bad).
+
+    Each data line is a weighted mix of image rows: vertical scaling spreads a
+    broadcast line over neighbouring rows, and the mix undoes that.
+    tap: is called with the top rows of each frame (at least tap_rows)."""
+    nrows = max(max(m) for m in mixes) + 1
+    if tap:
+        nrows = max(nrows, tap_rows)
+    check_grid(width, phase, bit_width)
+    cells = [phase + i * bit_width for i in range(100)]
+    grid = [(int(x), x - int(x)) for x in cells]
+    for buf in read_rows(path, width, nrows):
         if tap:
             tap(buf)
         frame = []
@@ -130,9 +149,6 @@ def read_lines(path, width, mixes, phase, bit_width, tap=None):
             frame += [sum((not s[b + 1 + i]) << i for i in range(8))
                       for b in range(0, 100, 10)]
         yield frame
-    proc.stdout.close()
-    if proc.wait():
-        sys.exit("ffmpeg failed")
 
 
 def detect_adr(frames):
@@ -182,10 +198,10 @@ class Timeline:
         for f, a in enumerate(frames):
             if self.repeat[f]:
                 continue
-            for i in range(17):
+            for i in range(len(a) - 3):
                 if (a[i] == 0x56 and a[i + 1] == 0xAE and a[i + 2] in (DATA_ADR, AUX_ADR)
                         and a[i + 3] is not None and (a[i + 3] & 15) < 10):
-                    lbn = a[i + 4] if i + 4 < 20 else None
+                    lbn = a[i + 4] if i + 4 < len(a) else None
                     # SYS bits 4-6 count block groups, so they must match LBN
                     if lbn is not None and a[i + 2] == DATA_ADR and \
                             (a[i + 3] >> 4 & 7) != (lbn + 1) // 4 % 8:
@@ -259,6 +275,7 @@ class Assembler:
 
     def __init__(self, tl, stats):
         self.tl, self.stats = tl, stats
+        self.seen = len(tl.frames[0]) if tl.frames else 20  # bytes per frame
         self.place()
 
     # -- frames -> slots ---------------------------------------------------
@@ -302,7 +319,7 @@ class Assembler:
     def byte(self, pos):
         t, i = divmod(pos, FRAME_BYTES)
         f = self.at.get(t)
-        return None if f is None or i >= 20 else self.tl.frames[f][i]
+        return None if f is None or i >= self.seen else self.tl.frames[f][i]
 
     # -- slots -> blocks ---------------------------------------------------
     def cut(self):
@@ -436,7 +453,7 @@ class Assembler:
                     for t in range(p // FRAME_BYTES,
                                    (p + size - 1) // FRAME_BYTES + 1):
                         lo = max(0, p - t * FRAME_BYTES)
-                        hi = min(20, p + size - t * FRAME_BYTES)
+                        hi = min(self.seen, p + size - t * FRAME_BYTES)
                         if lo < hi:
                             twins[t].append((lo, hi, p2 - p))
 
@@ -552,13 +569,30 @@ def estimate_gaps(field, tl, asm, copies):
     return estimate.collect(logits, where, copies)
 
 
+def read_all_lines(logits, stats, adr=None):
+    """Place the readings of a model for all four lines of a frame.
+
+    Returns the timeline, the block copies, the evidence for their bytes and
+    {broadcast frame: captured frame}."""
+    import estimate
+    global DATA_ADR
+    frames = estimate.clear_bytes(logits)
+    DATA_ADR = detect_adr(frames) if adr is None else adr
+    tl = Timeline(frames)
+    asm = Assembler(tl, stats)
+    copies = list(asm.bodies(asm.run()))
+    return tl, copies, estimate.collect(logits, asm.at, copies), asm.at
+
+
 # --------------------------------------------------------------- finishing
 
-def finish(merger, stats, evidence=None):
+def finish(merger, stats, evidence=None, full=False):
     """number -> (key, payload list with None for gaps, state, notes).
 
     evidence: result of estimate_gaps(). notes says for each payload byte how
-    it was estimated; None is a received byte."""
+    it was estimated; None is a received byte.
+    full: the evidence covers all bytes, not only the faint field. Then it
+    decides alone, because it also knows how certain each reading is."""
     if evidence is not None:
         import estimate
     out = {}
@@ -575,7 +609,7 @@ def finish(merger, stats, evidence=None):
                 if ranked[0][1] == ranked[1][1]:
                     continue                    # undecidable: treat as missing
             stats["overlap"] += sum(c.values()) > 1
-            body[i] = ranked[0][0]
+            body[i] = None if full else ranked[0][0]
         body[0], body[1], body[2], body[4] = 0x56, 0xAE, DATA_ADR, num & 255
         # SYS is known from its length code plus the group counter
         if body[3] is None:
@@ -596,8 +630,11 @@ def finish(merger, stats, evidence=None):
             state = "unverified"
         notes = [None] * size
         if evidence is not None and state == "gaps":
-            body, notes = estimate.fill(body, evidence.get(num, {}))
+            found = evidence.get(num, {})
+            body, notes = estimate.fill(body, found)
             labels = {n[0] for n in notes if n}
+            if full:
+                notes = estimate.drop_clear(body, notes, found)
             state = next((s for s in ("verified", "corrected", "estimated")
                           if s in labels), state)
         out[num] = (body[5], body[6:-2], state, notes[6:-2])
@@ -796,7 +833,11 @@ def main(argv=None):
     ap.add_argument("--estimate", action="store_true",
                     help="fill gaps from the faint second field (needs numpy)")
     ap.add_argument("--model", metavar="FILE",
-                    help="model for --estimate (default: models/wdr1995.npz)")
+                    help="model for --estimate "
+                         "(default: models/faint-field.npz)")
+    ap.add_argument("--first-row", type=int, default=0, metavar="N",
+                    help="picture row where the data lines begin, for "
+                         "--estimate (default: 0)")
     args = ap.parse_args(argv)
 
     require_ffmpeg()
@@ -817,9 +858,14 @@ def main(argv=None):
         if not os.path.isfile(args.model):
             ap.error(f"no such model: {args.model}")
         field = estimate.FaintField(estimate.Model(args.model), dims[0],
-                                    args.phase, args.bit_width)
+                                    args.phase, args.bit_width, args.first_row)
+        if args.first_row < 0 or field.rows > dims[1]:
+            ap.error("--first-row is outside of the picture")
+    if field and field.model.full:
+        return recover_all_lines(args, field, dims[0])
     frames = list(read_lines(args.input, dims[0], mixes, args.phase,
-                             args.bit_width, field.push if field else None))
+                             args.bit_width, field.push if field else None,
+                             field.rows if field else 0))
     os.makedirs(args.outdir, exist_ok=True)
 
     bad = sum(v is None for f in frames for v in f[::10])
@@ -839,6 +885,12 @@ def main(argv=None):
     evidence = estimate_gaps(field, tl, asm, copies) \
         if field else None
     blocks = finish(merge(copies), stats, evidence)
+    report(tl, blocks, stats)
+    write_outputs(blocks, args.outdir, args.rate)
+    return 0
+
+
+def report(tl, blocks, stats):
     states = collections.Counter(b[2] for b in blocks.values())
     print(f"headers      : {len(tl.anchors)}")
     print(f"blocks       : {len(blocks)}  " +
@@ -848,6 +900,29 @@ def main(argv=None):
     print(f"tracking     : {stats['moved']} frame moves, "
           f"{stats['collisions']} frames without a place, "
           f"{stats['renumbered']} renumbered, {stats['breaks']} breaks")
+
+
+def recover_all_lines(args, field, width):
+    """main() for a model that reads all four lines of a frame."""
+    check_grid(width, args.phase, args.bit_width)
+    for buf in read_rows(args.input, width, field.rows):
+        field.push(buf)
+    logits = field.logits()
+    data = int(logits.any((1, 2)).sum())
+    print(f"frames       : {len(logits)}, with data lines: {data}")
+    stats = collections.Counter()
+    tl, copies, evidence, _ = read_all_lines(logits, stats, args.adr)
+    print(f"data channel : address {DATA_ADR:02X}")
+    blocks = finish(merge(copies), stats, evidence, full=True)
+    good = sum(b[2] in ("verified", "corrected") for b in blocks.values())
+    if not copies or good < 0.2 * len(blocks):
+        print(f"all lines    : the model does not fit this recording (only "
+              f"{good} of {len(blocks)} blocks have a correct checksum)")
+        return 1
+    print(f"all lines    : {good} of {len(blocks)} blocks "
+          f"({100 * good / len(blocks):.1f}%) confirmed by their checksum")
+    report(tl, blocks, stats)
+    os.makedirs(args.outdir, exist_ok=True)
     write_outputs(blocks, args.outdir, args.rate)
     return 0
 

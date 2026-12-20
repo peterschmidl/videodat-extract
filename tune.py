@@ -13,6 +13,8 @@ Analyses a capture and suggests which tool to run, with all settings.
      if not, bytes are missing between the lines -> recover.py
   4. in that case, look for faint remains of the second field in the rows
      around the data lines -> recover.py --estimate
+  5. if neighbouring data lines are blended, try the models that can separate
+     them and count correct checksums -> recover.py --estimate --model
 
 Example:
     python tune.py capture.mkv
@@ -279,6 +281,60 @@ def faint_field(frames, width, rows, bw, phase):
     return strongest
 
 
+def blended_models():
+    """Models that read all four lines of a frame: [(path, model)]."""
+    import estimate
+    folder, found = os.path.dirname(estimate.MODEL), []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if name.endswith(".npz"):
+            model = estimate.Model(os.path.join(folder, name))
+            if model.full:
+                found.append((os.path.join(folder, name), model))
+    return found
+
+
+def try_model(model, frames, width, bw, phase, first):
+    """(confirmed, all) blocks if the model reads these frames."""
+    import estimate
+    field = estimate.FaintField(model, width, phase, bw, first)
+    for fr in frames:
+        field.push(fr)
+    stats = collections.Counter()
+    _, copies, evidence, _ = recover.read_all_lines(field.logits(), stats)
+    blocks = recover.finish(recover.merge(copies), stats, evidence, full=True)
+    return (sum(b[2] in ("verified", "corrected") for b in blocks.values()),
+            len(blocks))
+
+
+def separated(found):
+    return found[1] >= 5 and found[1] >= 0.5 * found[2]
+
+
+def find_model(frames, source, width, top_rows, bw, phase, row):
+    """The model that separates blended lines best: (path, good blocks, all
+    blocks, first row). row: first row in which data was found. The lines can
+    begin a row earlier, if that one is too faint to be read."""
+    tries = [(path, model, first) for path, model in blended_models()
+             for first in (row, row - 1, row + 1)
+             if 0 <= first <= top_rows - 8]
+    best = None
+    while tries:
+        for path, model, first in tries:
+            if best and best[0] == path and separated(best):
+                continue                # its row is already known
+            good, total = try_model(model, frames, width, bw, phase, first)
+            if best is None or good > best[1]:
+                best = path, good, total, first
+        # the data may start late: read on until there is enough to test
+        more = [] if best[2] >= 20 or len(frames) > 4000 else [
+            fr[:top_rows * width] for fr in itertools.islice(source, 900)]
+        if not more:
+            break
+        frames += more
+        best = None
+    return best
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Analyse a capture and suggest the right tool and settings.")
@@ -345,6 +401,34 @@ def main(argv=None):
                   "contain errors.")
         return 0
 
+    if len(rows) > 2 and not args.raw_input and top_rows >= 8:
+        try:
+            found = find_model(frames, source, width, top_rows,
+                               res["bit_width"], res["phase"],
+                               res["data_rows"][0])
+        except ImportError:
+            print("\nMore than one field is visible, but the lines cannot be "
+                  "read directly. They may be\nblended because the picture was "
+                  "scaled. Install numpy and run tune.py again: it\ncan then "
+                  "test whether recover.py --estimate separates them.")
+            return 1
+        if found and separated(found):
+            path, good, total, first = found
+            print(f"separation   : {good} of {total} blocks have a correct "
+                  f"checksum with {os.path.basename(path)}")
+            print("\nBoth fields are there, but neighbouring lines are blended "
+                  "(the picture was scaled):\nuse recover.py with the model "
+                  "that separates them (needs numpy)")
+            try:
+                path = os.path.relpath(path)
+            except ValueError:
+                pass                    # on another drive (Windows)
+            path = shlex.quote(path) if os.name != "nt" else f'"{path}"'
+            print(f"\n  {python} recover.py {quoted} {geometry} --estimate "
+                  f"--model {path} "
+                  + (f"--first-row {first} " if first else "") + "-o out")
+            return 0
+
     if res["total"] < 2:
         print("\nToo few blocks in this clip for a certain verdict.")
     if len(rows) == 2 and not args.raw_input:
@@ -366,6 +450,8 @@ def main(argv=None):
               "video): use recover.py")
         if trace is not None and trace >= 0.3:
             option = "--estimate "
+            if res["data_rows"][0]:
+                option += f"--first-row {res['data_rows'][0]} "
             print("The second field is still faintly visible, so --estimate "
                   "can fill many of the\ngaps (needs numpy). Without it, only "
                   "bytes that were really received are used.")
@@ -382,6 +468,10 @@ def main(argv=None):
     print(f"\nNo clear recommendation: found {len(rows)} data line(s) per frame. "
           "A complete recording\nhas 4 (main.py), a deinterlaced one 2 "
           "(recover.py). Check the rows listed above.")
+    if len(rows) > 2 and not args.raw_input:
+        print("If the picture was scaled, the lines may be blended, and no "
+              "model fits this recording\nyet. train_estimate.py --all-lines "
+              "can make one.")
     return 1
 
 
