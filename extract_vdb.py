@@ -233,15 +233,20 @@ def find_records(src, index):
 #   00 n a b      n times the two bytes a b
 #   80 n ...      n bytes as they are
 #   01..7F        that many bytes 00
-#   81..FE        (value - 80) bytes FF
+#   81..FF        (value - 80) bytes FF
 # A literal, zero or FF run is only followed by another one of its kind in the
-# same row if it has the maximum length.
+# same row if it has the maximum length, or for the last two pixels of the row.
+# With 256 colours, a row can have one pixel more than the width says: usually
+# if the width is odd, sometimes also if it is even, and not always in all rows
+# of a picture. A row without it is called SHORT here.
 
-LITERAL, PATTERN, ZEROS, ONES, REPEAT, LOST = range(6)
+LITERAL, PATTERN, ZEROS, ONES, REPEAT, LOST, SHORT = range(7)
 BEAM = 18.0                     # how much worse than the best is still tried
 GIVE_UP = 14.0                  # penalty for declaring a row unreadable
+RARE = 1e-4                     # share of rows with the unusual length
+SPLIT = 2.0                     # penalty for a split run at the end of a row
 SPAN = 262                      # more than the longest token
-FULL = {LITERAL: 255, ZEROS: 127, ONES: 126}
+FULL = {LITERAL: 255, ZEROS: 127, ONES: 127}
 
 
 class Unpacker:
@@ -251,10 +256,14 @@ class Unpacker:
     that must not follow (slot = width * kind + column). Where a control
     byte is uncertain, all its values are tried. Only sequences in which every
     row ends exactly at the picture's edge survive. Penalties are relative to
-    taking every byte for a pixel, so they can be compared between positions."""
+    taking every byte for a pixel, so they can be compared between positions.
 
-    def __init__(self, data, sure, width):
+    short: share of rows that are one pixel shorter than `width`."""
+
+    def __init__(self, data, sure, width, short=0.0):
         self.raw = np.frombuffer(data, np.uint8)
+        self.short = short
+        self.give_up = GIVE_UP
         self.sure, self.width, self.size = sure, width, len(data)
         seen = np.bincount(self.raw[sure > 0.9], minlength=256) + 0.5
         likely = sure * (seen / seen.sum())[self.raw] + (1 - sure) / 256
@@ -279,16 +288,19 @@ class Unpacker:
         kinds, counts = np.full(5, 2.0), np.full((5, 256), 0.02)
         ends = total = 1
         x = 0
-        for at, kind, n in tokens:
+        for (at, kind, n), after in zip(tokens, tokens[1:] + [(0, LOST, 0)]):
+            if kind == SHORT:
+                continue
             x = 0 if kind == LOST else \
                 x + n * (kind != REPEAT) * (1 + (kind == PATTERN))
+            end = x == self.width or after[1] == SHORT
             if kind != LOST and self.sure[at:at + 2].min() == 1:
                 kinds[kind] += 1
-                if x != self.width:
+                if not end:
                     counts[kind][n] += 1
-                ends += x == self.width
+                ends += end
                 total += kind != REPEAT
-            x %= self.width
+            x *= not end
         self.kinds = -np.log(kinds / kinds.sum())
         self.ends = min(0.9, ends / total)
         self.set_counts(counts / counts.sum(1, keepdims=True))
@@ -314,6 +326,13 @@ class Unpacker:
         numbers = np.arange(256)
         raw, sure = self.raw, self.sure
 
+        def store(price, r, x, code):
+            good = np.flatnonzero(price < cost[r, x])
+            # several offers for one state: the cheapest has to win
+            good = good[np.argsort(-price[good], kind="stable")]
+            cost[r[good], x[good]] = price[good]
+            back[r[good], x[good]] = here << 32 | code[good]
+
         def offer(to, adv, price, kind, n):
             """Reach new states from all columns of the current position; the
             arguments may be arrays (one entry per count)."""
@@ -326,15 +345,27 @@ class Unpacker:
             price = price[ok]
             to, adv, n = (np.broadcast_to(v, (len(ok),)) if np.ndim(v) == 0
                           else v[ok] for v in (to, adv, n))
-            use = np.flatnonzero(held != group.get(kind, 9))
+            use = np.flatnonzero((held != group.get(kind, 9))
+                                 | (cols % w >= w - 2))
             if kind == REPEAT:
                 use = use[cols[use] == 0]
             x = cols[use, None] % w
-            c = frm[use, None] + price
+            c = (frm + SPLIT * (held == group.get(kind, 9)))[use, None] + price
             if kind != REPEAT:
-                c = c - self.counts[kind][n] - np.log(
-                    np.exp(-self.counts[kind][n]) * (1 - self.ends)
-                    / self.fits[kind][w - x] + self.ends * (x + adv == w))
+                c = c - self.counts[kind][n]
+                go = np.exp(-self.counts[kind][n]) * (1 - self.ends)
+                p = go / self.fits[kind][w - x] + self.ends * (x + adv == w)
+                if self.short:
+                    q = go / self.fits[kind][np.maximum(w - x - 1, 1)]
+                    i, j = np.nonzero(x + adv == w - 1)
+                    if len(i):
+                        store(c[i, j] - np.log(
+                            self.short * (q[i, j] + self.ends)),
+                              to[j] % SPAN, np.zeros(len(i), int),
+                              cols[use[i]] << 12 | (kind + 8) << 8 | n[j])
+                    p = p * (1 - self.short) \
+                        + q * self.short * (x + adv < w - 1)
+                c = c - np.log(p)
             x = x + adv
             i, j = np.nonzero((c <= best + BEAM) & (x <= w))
             if not len(i):
@@ -345,12 +376,7 @@ class Unpacker:
                              x + w * group[kind], np.where(x == w, 0, x))
             else:
                 x[x == w] = 0
-            good = np.flatnonzero(c < cost[r, x])
-            # several offers for one state: the cheapest has to win
-            good = good[np.argsort(-c[good], kind="stable")]
-            r, x, i, j = r[good], x[good], use[i[good]], j[good]
-            cost[r, x] = c[good]
-            back[r, x] = here << 32 | cols[i] << 12 | kind << 8 | n[j]
+            store(c, r, x, cols[use[i]] << 12 | kind << 8 | n[j])
 
         for here in range(size):
             row = cost[here % SPAN]
@@ -373,8 +399,8 @@ class Unpacker:
                 continue
             k = int(frm.argmin())
             low = frm[k]
-            if low + GIVE_UP < cost[after, lost]:
-                cost[after, lost] = low + GIVE_UP
+            if low + self.give_up < cost[after, lost]:
+                cost[after, lost] = low + self.give_up
                 back[after, lost] = here << 32 | int(cols[k]) << 12 | LOST << 8
 
             first, certain = int(raw[here]), sure[here] == 1
@@ -406,22 +432,24 @@ class Unpacker:
                               + self.kinds[REPEAT] + each[n], REPEAT, n)
             for kind, base in (ZEROS, 0), (ONES, 0x80):
                 if certain:
-                    if 0 < first - base < 0x80 and first < 255:
+                    if 0 < first - base < 0x80:
                         n = first - base
                         offer(here + 1, n, self.kinds[kind] - self.pixel[here]
                               + self.counts[kind][n], kind, n)
                 else:
-                    n = numbers[1:min(w, 127 - (base > 0)) + 1]
+                    n = numbers[1:min(w, 127) + 1]
                     offer(here + 1, n, self.option(here, n + base)
                           + self.kinds[kind] + self.counts[kind][n], kind, n)
 
         last = cost[size % SPAN]
-        x = 0 if last[0] <= last[lost] + GIVE_UP else lost
+        x = 0 if last[0] <= last[lost] + self.give_up else lost
         total, code = float(last[x]), int(back[size % SPAN, x])
         tokens = []
         while True:
             at, x = code >> 32, code >> 12 & 0xFFFFF
-            tokens.append((at, code >> 8 & 15, code & 255))
+            if code >> 11 & 1:
+                tokens.append((at, SHORT, 0))
+            tokens.append((at, code >> 8 & 7, code & 255))
             if at == 0:
                 return total, tokens[::-1]
             cols, backs, stuck = kept[at]
@@ -470,40 +498,58 @@ class Picture:
         widths = {w: fits(6, w) - 8 * (w in [h[0] for h in hints])
                   for w in range(8, SCREEN[0] + 1)}
         self.width = min(widths, key=widths.get)
-        self.padded = True
+        self.extra = self.planes == 255 and self.width % 2
+        if self.version != 0 and self.planes == 255:
+            self.extra = 1
         if self.version == 0:
             return self.unpack_pcx()
         likely = [w for w in widths if widths[w] < widths[self.width] + 12]
         if len(likely) > 1:
             self.width = self.guess_width(likely, widths)
-        elif self.planes == 255 and self.width % 2:
-            self.width = self.guess_width(likely, widths)
         size = self.row_size(self.width)
-        unpacker = Unpacker(self.body, self.sure, size)
+        short = self.short_rows(self.width)
+        unpacker = Unpacker(self.body, self.sure, size, short)
+        options = (short, 1 - short, 0.5) if short else (0,)
         if self.sure.min(initial=1) < 1:
-            sample = Unpacker(*self.stretch(8000), size)
-            for _ in range(2):
-                sample.learn(sample.run()[1])
+            # a small sample is enough to learn how the tokens are used
+            samples = [Unpacker(*self.stretch(8000), size, s)
+                       for s in options[:2]]
+            tries = [s.run() for s in samples]
+            best = min(range(len(tries)), key=lambda i: tries[i][0])
+            sample = samples[best]
+            sample.learn(tries[best][1])
+            sample.learn(sample.run()[1])
             unpacker.kinds, unpacker.ends = sample.kinds, sample.ends
             unpacker.counts, unpacker.fits = sample.counts, sample.fits
-        self.assemble(unpacker.run()[1])
+        else:                   # nothing is damaged: every row can be read
+            unpacker.give_up = 500.0
+        # Which rows have the extra pixel: as usual, the other way round, or
+        # mixed? Only the whole picture can tell for sure.
+        results = []
+        for unpacker.short in options:
+            results.append(unpacker.run())
+        self.assemble(min(results, key=lambda r: r[0])[1])
 
     def row_size(self, width):
-        if self.planes == 255:      # usually an even number of bytes
-            return (width + self.padded) // 2 * 2 if self.padded else width
+        if self.planes == 255:
+            return width + self.extra
         return (width + 7) // 8 * self.planes
+
+    def short_rows(self, width):
+        """Expected share of rows without the extra pixel."""
+        return 0 if self.planes != 255 else RARE if width % 2 else 1 - RARE
 
     def guess_width(self, likely, penalty):
         """The right width is the one at which the rows come out even."""
         sizes = {}
-        for self.padded in (True, False) if self.planes == 255 else (True,):
-            for w in likely:
-                size, p = self.row_size(w), penalty[w] + 4 * (not self.padded)
-                if size not in sizes or p < sizes[size][0]:
-                    sizes[size] = p, w, self.padded
+        for w in likely:
+            size = self.row_size(w)
+            if size not in sizes or penalty[w] < sizes[size][0]:
+                sizes[size] = penalty[w], w
 
         def cost(size, length, learn=False):
-            unpacker = Unpacker(*self.stretch(length), size)
+            usual = self.short_rows(sizes[size][1])
+            unpacker = Unpacker(*self.stretch(length), size, usual)
             total, tokens = unpacker.run()
             if learn:
                 unpacker.learn(tokens)
@@ -522,8 +568,7 @@ class Picture:
                 order[1:], key=lambda size: cost(size, 700))[:3]
         if len(order) > 1:
             order = [min(order, key=lambda size: cost(size, 8000, True))]
-        _, width, self.padded = sizes[order[0]]
-        return width
+        return sizes[order[0]][1]
 
     def stretch(self, length):
         """The part of the pixel data with the fewest gaps."""
@@ -534,7 +579,7 @@ class Picture:
 
     def assemble(self, tokens):
         size, body = self.row_size(self.width), self.body
-        rows, row, trust, repeat = [], [], [], 1
+        rows, row, trust, repeat, doubt = [], [], [], 1, False
 
         def lost(count):
             if rows and rows[-1][0] is None:
@@ -548,8 +593,12 @@ class Picture:
                     row, trust = [], []
                 lost(1)
                 continue
+            if kind == SHORT:
+                rows.append([row + [255], trust + [0], repeat, doubt])
+                row, trust, repeat = [], [], 1
+                continue
             if kind == REPEAT:
-                repeat = n + 1
+                repeat, doubt = n + 1, self.sure[at:at + 4].min() < 1
                 continue
             if kind == LITERAL:
                 row += body[at + 2:at + 2 + n]
@@ -561,8 +610,19 @@ class Picture:
                 row += [0 if kind == ZEROS else 255] * n
                 trust += [self.sure[at]] * n
             if len(row) >= size:
-                rows += [[row[:size], trust[:size]]] * repeat
+                rows.append([row[:size], trust[:size], repeat, doubt])
                 row, trust, repeat = [], [], 1
+
+        # A damaged byte can look like a repeated row. Too many rows reveal it.
+        groups = [r for r in rows if r[0] is not None]
+        excess = sum(r[2] for r in groups) - (self.height or 1 << 30)
+        for r in sorted(groups, key=lambda r: -r[2]):
+            if r[3] and excess > 0:
+                less = min(r[2] - 1, excess)
+                r[2] -= less
+                excess -= less
+        rows = [part for r in rows
+                for part in ([r] if r[0] is None else [r[:2]] * r[2])]
 
         # How many rows are in the unreadable parts? The height tells the sum.
         good = sum(r[0] is not None for r in rows)
