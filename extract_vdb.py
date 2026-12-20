@@ -11,7 +11,8 @@ Files recovered from a video have gaps and wrong bytes. If the lists written by
 recover.py (.missing.txt, .estimated.txt) are next to the .VDB, they are used to
 repair the structure: a damaged length or control byte is replaced by the value
 that makes the rest of the file fit. Pixels that were never received are copied
-from the row above.
+from the row above. Estimated letters are corrected with a word list (see
+spelling.py); corrections.txt lists every corrected word.
 
     python extract_vdb.py out/WDRCC-03.VDB -o magazine
 
@@ -39,10 +40,13 @@ try:
 except ImportError:
     sys.exit("error: extract_vdb.py needs numpy (python -m pip install numpy)")
 
+import spelling
+
 SCREEN = 640, 480
 KINDS = {0x000: "", 0x001: "list", 0x010: "page", 0x014: "text",
          0x020: "program", 0x040: "document"}
 DELETED = 0x800                 # flag of records that were replaced
+MISSING = "\u00b7"              # stands for a character never received
 MAGIC = {"": [b"VDPC", b"Creative Voice File", b"CTMF"],
          "page": [b"VR", b"VT"], "document": [b"DT"]}
 EGA = [(0, 0, 0), (0, 0, 170), (0, 170, 0), (0, 170, 170), (170, 0, 0),
@@ -98,6 +102,7 @@ class Record:
         self.deleted = bool(flags >> 20 & DELETED)
         self.number_sure = number_sure
         self.data, self.sure = src.part(offset + 12, offset + 12 + length)
+        self.fixed = self.data          # the same with corrected texts
         self.kind = self.find_kind()
 
     def find_kind(self):
@@ -708,12 +713,14 @@ def write_png(path, image, palette):
 #   4 bytes depending on the type; s16 x, y, width, height (little endian)
 
 PICTURE_OBJECTS = 0x21, 0x27, 0x2A
+LABELLED = 0x16, 0x1A, 0x25, 0x2C
 OBJECTS = (0x14, 0x16, 0x1A, 0x23, 0x25, 0x26, 0x2C) + PICTURE_OBJECTS
 
 
 class Page:
     def __init__(self, record):
         self.data, self.sure = record.data, record.sure
+        self.fixed = record.fixed
         at = int.from_bytes(self.data[2:4], "little")
         if self.sure[2:4].min(initial=1) < 1 or not self.plausible(at):
             at = max(range(16, max(17, len(self.data) - 23)),
@@ -807,38 +814,117 @@ def picture_sizes(records):
 
 # ----------------------------------------------------------- texts and sound
 
-def decode_text(data, sure, start=0, end=None):
-    """(character, certainty) pairs; a middle dot stands for a missing one."""
+def decode_text(record, start=0, end=None):
+    """[(character, certainty, character read before the correction or None)];
+    a middle dot stands for a missing character."""
+    def shown(c, s):
+        return "\n" if c == "\r" else c if s and (c >= " " or c == "\n") \
+            else MISSING
+
     out = []
-    part = data[start:end]
-    for c, s in zip(part.decode("cp437"), sure[start:end]):
-        if s == 0:
-            out.append(("\u00b7", 0))
-        elif c == "\r":
-            out.append(("\n", s))
+    for was, c, s in zip(record.data[start:end].decode("cp437"),
+                         record.fixed[start:end].decode("cp437"),
+                         record.sure[start:end]):
+        if c != was:
+            out.append((shown(c, 1), s, shown(was, s)))
+        elif s == 0:
+            out.append((MISSING, 0, None))
         elif c == "\n" and out and out[-1][0] == "\n":
             continue
-        elif c >= " " or c == "\n":
-            out.append((c, s))
-        elif s < 1:
-            out.append(("\u00b7", 0))
+        elif c >= " " or c in "\r\n" or s < 1:
+            out.append((shown(c, s), s if c >= " " or c in "\r\n" else 0,
+                        None))
     while out and out[-1][0] in "\n ":
         out.pop()
     return out
 
 
-def record_text(record):
-    skip = 2 if record.kind == "document" else 0
-    end = len(record.data)
-    while end > skip and record.data[end - 1] == 0:
+def text_range(record):
+    start, end = 2 if record.kind == "document" else 0, len(record.data)
+    while end > start and record.data[end - 1] == 0:
         end -= 1
-    return decode_text(record.data, record.sure, skip, end)
+    return start, end
+
+
+def record_text(record):
+    return decode_text(record, *text_range(record))
 
 
 def write_text(path, record):
-    text = "".join(c for c, _ in record_text(record))
+    text = "".join(c for c, _, _ in record_text(record))
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text + "\n")
+
+
+def split_words(chars):
+    """Cut a text at its blanks: [(blank?, characters)]. A blank that is a
+    correction itself stays within the word."""
+    out = []
+    for c in chars:
+        blank = c[0] in " \n" and c[2] is None
+        if not out or out[-1][0] != blank:
+            out.append((blank, []))
+        out[-1][1].append(c)
+    return out
+
+
+def before_after(word):
+    """A word as it was read and as it is now, None if nothing changed."""
+    if any(was is not None for _, _, was in word):
+        return ("".join(was or c for c, _, was in word),
+                "".join(c for c, _, _ in word))
+    return None
+
+
+def correct_texts(records, words):
+    """Correct the estimated letters of all texts and page labels.
+    words: spelling of the word list, see spelling.Speller"""
+    places = []
+    for r in records:
+        if r.kind in ("text", "document"):
+            places.append((r, *text_range(r)))
+        elif r.kind == "page":
+            page = Page(r)
+            labels = {page.label(o)[0] for o in page.objects
+                      if o["good"] and o["kind"] in LABELLED}
+            places += [(r, *where) for where in labels if where]
+    texts = [(r, a, r.data[a:b], r.sure[a:b].tolist()) for r, a, b in places
+             if b > a]
+    if all(min(sure) == 1 for _, _, _, sure in texts):
+        return
+    print("correcting the texts", flush=True)
+    speller = spelling.Speller([w for _, _, data, sure in texts
+                                for w in spelling.whole_words(data, sure)],
+                               words)
+    for r, a, data, sure in texts:
+        new = speller.correct(data, sure)
+        r.fixed = r.fixed[:a] + new + r.fixed[a + len(data):]
+
+
+def list_corrections(records):
+    """Lines for corrections.txt"""
+    out = []
+
+    def add(place, chars, count=True):
+        line = 1
+        for _, word in split_words(chars):
+            changed = before_after(word)
+            if changed:
+                old, new = (w.replace("\n", " / ") for w in changed)
+                out.append(place + f", line {line}" * count
+                           + f": {old} -> {new}")
+            line += sum(c == "\n" for c, _, _ in word)
+
+    for r in records:
+        if r.kind in ("text", "document") and r.file:
+            add(r.file, record_text(r))
+        elif r.kind == "page" and not r.deleted:
+            page = Page(r)
+            for where in sorted({page.label(o)[0] or (0, 0) for o in
+                                 page.objects
+                                 if o["good"] and o["kind"] in LABELLED}):
+                add(f"page {r.number}", decode_text(r, *where), False)
+    return out
 
 
 def write_sound(path, record):
@@ -895,19 +981,27 @@ h2 { margin: 3rem 0 .5rem; font-size: 1.1rem }
   margin: 1rem 0; overflow: auto }
 .file pre { font: 13px/1.35 monospace }
 i { font-style: normal; opacity: .55 }
+u { text-decoration: underline dotted #b00 }
 img { image-rendering: pixelated }
 """
 
 
 def to_html(chars):
-    """Uncertain characters are shown paler."""
-    out, dim = [], False
-    for c, s in chars:
-        if (s < 0.9) != dim and c != "\n":
-            dim = not dim
-            out.append("<i>" if dim else "</i>")
-        out.append(html.escape(c))
-    return "".join(out) + ("</i>" if dim else "")
+    """Uncertain characters are shown paler, corrected words underlined."""
+    out = []
+    for _, word in split_words(chars):
+        body, dim = [], False
+        for c, s, was in word:
+            if (s < 0.9 and was is None) != dim and c != "\n":
+                dim = not dim
+                body.append("<i>" if dim else "</i>")
+            body.append(html.escape(c))
+        body = "".join(body) + "</i>" * dim
+        changed = before_after(word)
+        if changed:
+            body = f'<u title="read: {html.escape(changed[0])}">{body}</u>'
+        out.append(body)
+    return "".join(out)
 
 
 def css_colour(number, share=7):
@@ -941,7 +1035,7 @@ def page_html(record, files):
             if where is None:
                 out.append(f'<div class="none" style="{box}">?</div>')
                 continue
-            chars = decode_text(page.data, page.sure, *where)
+            chars = decode_text(page, *where)
             size = max(8, min(h * .8, 1.9 * w / max(1, len(chars))))
             align = {1: "flex-end", 2: "center"}.get(page.word(p + 16),
                                                      "flex-start")
@@ -951,7 +1045,7 @@ def page_html(record, files):
                        f"<span>{to_html(chars)}</span></div>")
         elif kind in (0x1A, 0x25, 0x2C):
             where, _ = page.label(o)
-            text = to_html(decode_text(page.data, page.sure, *where)) \
+            text = to_html(decode_text(page, *where)) \
                 if where else "?"
             if kind == 0x1A:
                 path = f"#page-{number}"
@@ -966,7 +1060,7 @@ def page_html(record, files):
         elif kind == 0x26 and have in ("text", "document"):
             shown.add(number)
             chars = record_text(other)
-            lines = "".join(c for c, _ in chars).split("\n")
+            lines = "".join(c for c, _, _ in chars).split("\n")
             # nearly the longest: damaged texts have lines run together
             longest = sorted(map(len, lines))[len(lines) * 9 // 10]
             p = page.word(o["spec"] + 2) - 36
@@ -985,7 +1079,15 @@ def page_html(record, files):
     return "\n".join(out), shown
 
 
-def write_index(path, title, records, files):
+LEGEND = """<p>Parts of this magazine were not received well. <i>Pale
+letters</i> are uncertain, a middle dot stands for a missing letter. Words with
+a <u title="read: dottdd">dotted</u> line were corrected with a word list:
+place the mouse on them to see what was read. <a href="corrections.txt">List of
+all corrections</a></p>
+"""
+
+
+def write_index(path, title, records, files, corrected):
     parts, shown = [], set()
     pages = {r.number: r for r in reversed(records)
              if r.kind == "page" and not r.deleted}
@@ -1017,7 +1119,7 @@ def write_index(path, title, records, files):
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(f'<!DOCTYPE html>\n<html lang="de">\n<meta charset="utf-8">\n'
                 f"<title>{title}</title>\n<style>{STYLE}</style>\n"
-                f"<h1>{title}</h1>\n" + "\n".join(parts) + "\n</html>\n")
+                f"<h1>{title}</h1>\n" + LEGEND * corrected + "\n".join(parts) + "\n</html>\n")
 
 
 # -------------------------------------------------------------------- main
@@ -1069,7 +1171,9 @@ def combine(picture, older):
     picture.trust[better] = older.trust[better]
 
 
-def extract(path, outdir, index_path=None, jobs=None):
+def extract(path, outdir, index_path=None, jobs=None, words="old"):
+    """words: spelling of the word list that corrects the texts, see
+    spelling.Speller; None leaves them as they are"""
     src = Source(path)
     index_path = index_path or find_index(path, src.data)
     index = read_index(index_path, src.data) if index_path else {}
@@ -1129,6 +1233,19 @@ def extract(path, outdir, index_path=None, jobs=None):
         print(f"  {r.file}: {picture.width} x {picture.height}, "
               f"{100 * (picture.trust > 0).mean():.0f}% of the pixels read")
 
+    if words:
+        correct_texts(records, words)
+    corrections = list_corrections(records)
+    target = os.path.join(outdir, "corrections.txt")
+    if corrections:
+        with open(target, "w", encoding="utf-8", newline="\n") as f:
+            f.write("Words with uncertain letters that were corrected with a "
+                    "word list: as read -> as corrected\n\n"
+                    + "\n".join(corrections) + "\n")
+        print(f"  {len(corrections)} words corrected, see corrections.txt")
+    elif os.path.exists(target):        # left by an earlier run
+        os.remove(target)
+
     for r in records:
         if not r.file or r.kind == "picture":
             continue
@@ -1141,7 +1258,8 @@ def extract(path, outdir, index_path=None, jobs=None):
             with open(target, "wb") as f:
                 f.write(r.data)
     title = os.path.splitext(os.path.basename(path))[0]
-    write_index(os.path.join(outdir, "index.html"), title, records, files)
+    write_index(os.path.join(outdir, "index.html"), title, records, files,
+                bool(corrections))
 
     names = collections.Counter(r.kind for r in records if not r.deleted)
     print(", ".join(f"{n} {k}{'s' * (n > 1 and k not in ('music', 'unknown'))}"
@@ -1162,13 +1280,21 @@ def main(argv=None):
                          "to it)")
     ap.add_argument("--jobs", type=int,
                     help="pictures to unpack at the same time")
+    ap.add_argument("--spelling", choices=("old", "new"), default="old",
+                    help="German spelling of the texts, for the correction "
+                         "of estimated letters: old (before the reform of "
+                         "1996, the default) or new")
+    ap.add_argument("--no-correct", action="store_true",
+                    help="leave the estimated letters of the texts as they "
+                         "are")
     args = ap.parse_args(argv)
     if not os.path.isfile(args.input):
         ap.error(f"no such file: {args.input}")
     outdir = args.outdir or os.path.splitext(args.input)[0]
     if os.path.isfile(outdir):
         ap.error(f"{outdir} is a file, pass another folder with -o")
-    extract(args.input, outdir, args.idx, args.jobs)
+    extract(args.input, outdir, args.idx, args.jobs,
+            None if args.no_correct else args.spelling)
     return 0
 
 

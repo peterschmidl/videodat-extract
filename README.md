@@ -72,6 +72,7 @@ Characters of a file name that were not captured are replaced by `_`.
 | Pictures | `<outdir>/pictures/*.png` |
 | Sounds; music stays in its original format | `<outdir>/sounds/*.wav`, `*.cmf` |
 | Contents that could not be identified, and programme entries | `<outdir>/unknown/*.bin`, `<outdir>/programs/*.bin` |
+| Words with estimated letters that were corrected, as read and as corrected | `<outdir>/corrections.txt` |
 
 ## Frame format
 
@@ -300,6 +301,8 @@ This creates the folder `out/WDRCC-03`. Open its `index.html` in a browser.
 | `-o FOLDER` | output folder (default: name of the `.VDB` without its ending, next to it) |
 | `--idx FILE` | the `.IDX` of the database (default: looked up next to it) |
 | `--jobs N` | number of pictures to unpack at the same time |
+| `--spelling old\|new` | German spelling of the texts, for the correction of estimated letters: `old` (before the reform of 1996, the default) or `new` |
+| `--no-correct` | leave the estimated letters of the texts as they are |
 
 Keep the `.IDX`, `.missing.txt` and `.estimated.txt` files next to the `.VDB`.
 The tool uses them to find records with a damaged header and to see which bytes
@@ -311,6 +314,19 @@ How damage shows in the result:
 
 - A middle dot (`·`) stands for a character that was never received. In
   `index.html`, uncertain characters are paler.
+- Estimated letters are corrected with a German word list (`spelling.py`, see
+  `--spelling`). An
+  estimated letter is often wrong in a single bit: "Dadurcj" is "Dadurch" with
+  one bit turned over. The tool tries the likely misreadings of every uncertain
+  letter and keeps the reading that fits the word list and the words found
+  undamaged elsewhere in the magazine. It changes a letter only if that
+  reading is clearly the most likely one, and fills a gap only if a word lacks
+  at most three letters. Received letters, words in capitals and numbers stay
+  as they are. In `index.html`, corrected words have a dotted line; the mouse
+  shows what was read. `corrections.txt` lists them all. Tested with known
+  texts and the damage of the March 1995 recording, the correction repaired
+  about half of the damaged words (826 of 1,756) and spoiled one correct word
+  for every 24 it repaired. The `.VDB` itself is not changed.
 - Pixels that were never received are copied from the row above.
 - Grey areas on a page stand for texts or pictures that are missing. Small grey
   squares are symbols that were part of the original viewer program.
@@ -437,9 +453,14 @@ probably keep it from unpacking.
     recording, 642x480).
 - `train_estimate.py`: makes a model from a long recording.
 - `extract_vdb.py`: unpacks a `.VDB` database and rebuilds its pages.
+- `spelling.py`: corrects estimated letters of German texts with a word list,
+  for `extract_vdb.py`.
+- `words/`: German word lists in the spelling before and after the reform of
+  1996, from the Debian packages `wogerman` and `wngerman`; see
+  [words/README.md](words/README.md).
 - `tune.py`: analyses a capture and suggests the tool and its settings.
-- `selftest.py`: tests `main.py`, `recover.py`, `tune.py` and `extract_vdb.py` with
-  generated signals and files.
+- `selftest.py`: tests `main.py`, `recover.py`, `tune.py`, `extract_vdb.py` and
+  `spelling.py` with generated signals and files.
 
 ## Provenance
 
@@ -448,8 +469,8 @@ reads a live BT848 capture-card DMA buffer; this fork replaces the capture loop
 with a file reader and parameterizes the fixed BT848 geometry. The byte-level
 decode follows the original, with two additions: buffered blocks are flushed at
 end-of-stream, and directories and files are only created from headers with a
-correct checksum. `recover.py` and `extract_vdb.py` are new and not part of
-MultiDec.
+correct checksum. `recover.py`, `extract_vdb.py` and `spelling.py` are new and
+not part of MultiDec.
 
 ## License
 
@@ -461,6 +482,8 @@ derived:
 - `BT848.C` is based on code by Ralph Metzler and Marcus Metzler (1996-98) and
   Gerd Knorr (1997-98)
 - Python port and changes, Copyright (C) 2026 Peter Schmidl
+- The word lists in `words/` are Copyright (C) 1996-2002 Heinz Knutzen and
+  others, and 1999-2016 Björn Jacke and others, GPL version 2 or later
 
 The program comes without any warranty. The license covers this software only,
 not recordings or files extracted with it.

@@ -467,6 +467,36 @@ def test_row_lengths():
     print("SELFTEST PASSED: extract_vdb.py with different row lengths")
 
 
+def test_spelling():
+    """Wrong bits of estimated letters are corrected; what was received, names,
+    abbreviations, numbers and unclear cases stay."""
+    import spelling
+    speller = spelling.Speller(["Yogeshwar"] * 3)
+    # text as it was read (a middle dot is a missing letter), correct text and
+    # letters that are estimated although they were read correctly
+    for read, right, estimated in (
+            ("Dadurcj k\u00f6nnen", "Dadurch k\u00f6nnen", ""),
+            ("wird ein-\rgesmtxt.", "wird ein-\rgesetzt.", ""),
+            ("wei\u00b7erverar\u00b7eitet", "weiterverarbeitet", ""),
+            ("Ranga Yogmshwar", "Ranga Yogeshwar", ""),
+            ("im TV um 10:15 Uhr", "im TV um 10:15 Uhr", "TV:15"),
+            ("wir k\u00b7nnen das", "wir k\u00b7nnen das", ""),   # e or o umlaut
+            ("D\u00b7\u00b7\u00b7\u00b7ch das", "D\u00b7\u00b7\u00b7\u00b7ch das", "")):
+        data = read.replace("\u00b7", "\0").encode("cp437")
+        sure = [0.0 if a == "\u00b7" else 0.7 if a != b or a in estimated
+                else 1.0 for a, b in zip(read, right)]
+        got = speller.correct(data, sure).decode("cp437")
+        assert got.replace("\0", "\u00b7") == right, (read, got)
+    # the same wrong letter, but received
+    assert speller.correct(b"Dadurcj das", [1.0] * 11) == b"Dadurcj das"
+    # "dass" exists only in the new spelling: one bit from "dasq"
+    for words, right in (("old", "dasq"), ("new", "dass")):
+        got = spelling.Speller([], words).correct(b"so dasq es", [1.0] * 6
+                                                  + [0.7] + [1.0] * 3)
+        assert got.decode("cp437") == "so " + right + " es", (words, got)
+    print("SELFTEST PASSED: spelling.py corrects estimated letters")
+
+
 def test_database():
     try:
         import numpy                                            # noqa: F401
@@ -530,6 +560,14 @@ def test_database():
              for got, want in ((a, photo), (b, drawing))]
     print("damaged copy: {:.0%} and {:.0%} of the pixels right".format(*share))
     assert share[0] > 0.85 and share[1] > 0.85 and "\u00b7" in words
+    # every word that was corrected is a word of the true text
+    import spelling
+    with open(os.path.join(tmp, "damaged", "TEST", "corrections.txt"),
+              encoding="utf-8") as f:
+        fixes = [line.split(" -> ")[1] for line in f.read().split("\n")[2:]
+                 if line]
+    assert fixes and all(w in text.split() for fix in fixes
+                         for w in spelling.WORD.findall(fix)), fixes
     print("SELFTEST PASSED: extract_vdb.py with intact and damaged database")
 
 
@@ -538,4 +576,5 @@ if __name__ == "__main__":
     test_recover()
     test_blended()
     test_row_lengths()
+    test_spelling()
     test_database()
