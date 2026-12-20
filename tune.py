@@ -12,7 +12,8 @@ Analyses a capture and suggests which tool to run, with all settings.
      if they match, the capture is complete -> main.py
      if not, bytes are missing between the lines -> recover.py
   4. in that case, look for faint remains of the second field in the rows
-     around the data lines -> recover.py --estimate
+     around the data lines, and test which model reads them
+     -> recover.py --estimate --model
   5. if neighbouring data lines are blended, try the models that can separate
      them and count correct checksums -> recover.py --estimate --model
 
@@ -32,7 +33,21 @@ from main import probe_dimensions, iter_frames, require_ffmpeg
 from slicer import SliceParams, slice_line
 
 MIN_CONTRAST = 60
+# rows that show different lines agree in about 1 % of their bytes; a weaker
+# copy of the same line, even a noisy one, in far more
+SAME_LINE = 0.1
 BITS = 100                      # 10 bytes of 10 bits per line
+
+
+MIN_FIT = 0.85                  # as estimate.MIN_FIT, which needs numpy
+
+
+def quote(path):
+    try:
+        path = os.path.relpath(path)
+    except ValueError:
+        pass                    # on another drive (Windows)
+    return shlex.quote(path) if os.name != "nt" else f'"{path}"'
 
 
 def has_signal(line):
@@ -130,17 +145,20 @@ def group_rows(decoded):
 
     decoded: {row: [slice_row() result per frame]}; returns the clearest row
     of each group."""
+    def agree(r1, r2):
+        same = total = 0
+        for a, b in zip(decoded[r1], decoded[r2]):
+            if a and b:
+                total += 10
+                same += sum(x == y for x, y in zip(a[0], b[0]))
+        return same / total if total else 0
+
     groups = []
     for row in sorted(decoded):
-        if groups and row == groups[-1][-1] + 1:
-            same = total = 0
-            for a, b in zip(decoded[groups[-1][-1]], decoded[row]):
-                if a and b:
-                    total += 10
-                    same += sum(x == y for x, y in zip(a[0], b[0]))
-            if total and same > 0.5 * total:
-                groups[-1].append(row)
-                continue
+        if groups and row == groups[-1][-1] + 1 and \
+                max(agree(other, row) for other in groups[-1]) > SAME_LINE:
+            groups[-1].append(row)
+            continue
         groups.append([row])
 
     def clarity(row):
@@ -219,12 +237,9 @@ def analyse(frames, width, top_rows):
             "complete": good >= 2 and good >= 0.5 * total}
 
 
-def faint_field(frames, width, rows, bw, phase):
-    """Strength (0..1) of the second field's traces, None if untestable.
-
-    Each block is sent twice, so many bytes of the missing field are known
-    from the other copy. If the picture still follows those bits after the
-    influence of the two visible lines is removed, the field is not gone."""
+def assemble(frames, width, rows, bw, phase):
+    """Read two data lines and place them in the stream: (bytes per frame,
+    assembler, stream position -> value known from either copy)."""
     cells = [[slice_row(fr[r * width:(r + 1) * width], bw, phase)
               for r in rows] for fr in frames]
     data = [[v for g in pair for v in (g[0] if g else [None] * 10)]
@@ -232,6 +247,45 @@ def faint_field(frames, width, rows, bw, phase):
     recover.DATA_ADR = recover.detect_adr(data)
     asm = recover.Assembler(recover.Timeline(data), collections.Counter())
     truth = recover.known_bytes(list(asm.bodies(asm.run())))
+    return data, asm, truth
+
+
+def faint_models():
+    """Models that read a faint second field: [(path, model)]."""
+    import estimate
+    folder, found = os.path.dirname(estimate.MODEL), []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if name.endswith(".npz"):
+            model = estimate.Model(os.path.join(folder, name))
+            if not model.full:
+                found.append((os.path.join(folder, name), model))
+    return found
+
+
+def fit_models(frames, width, rows, bw, phase, first):
+    """How well each model reads the second field, as recover.py tests it:
+    [(share of the known bits read right, path)], the best first."""
+    import estimate
+    data, asm, truth = assemble(frames, width, rows, bw, phase)
+    slots = [None if None in data[f] else t for f, t in enumerate(asm.slot)]
+    out = []
+    for path, model in faint_models():
+        field = estimate.FaintField(model, width, phase, bw, first)
+        for fr in frames:
+            field.push(fr)
+        _, fit, known = estimate.place(field.logits(), slots, truth)
+        if known >= 1000:
+            out.append((fit, path))
+    return sorted(out, reverse=True)
+
+
+def faint_field(frames, width, rows, bw, phase):
+    """Strength (0..1) of the second field's traces, None if untestable.
+
+    Each block is sent twice, so many bytes of the missing field are known
+    from the other copy. If the picture still follows those bits after the
+    influence of the two visible lines is removed, the field is not gone."""
+    data, asm, truth = assemble(frames, width, rows, bw, phase)
 
     def bits(values):           # 1 = white, with start and stop bits
         return [b for v in values for b in
@@ -441,20 +495,50 @@ def main(argv=None):
             if not more:
                 break
             frames += more
-        option = ""
+        option, fits = "", None
         print("second field : " + (
             "not enough data blocks to look for it" if trace is None else
             f"{'clear' if trace >= 0.3 else 'weak'} traces (strength "
             f"{trace:.2f})" if trace >= 0.1 else "no traces left"))
         print("\nData is missing between the lines (deinterlaced or converted "
               "video): use recover.py")
+        first = res["data_rows"][0]
         if trace is not None and trace >= 0.3:
-            option = "--estimate "
-            if res["data_rows"][0]:
-                option += f"--first-row {res['data_rows'][0]} "
+            try:
+                fits = fit_models(frames, width, rows[:2], res["bit_width"],
+                                  res["phase"], first)
+            except ImportError:
+                fits = None
+            if fits:
+                print("models       : " + ", ".join(
+                    f"{os.path.basename(path)} reads {100 * fit:.0f}%"
+                    for fit, path in fits) + " of the known bits")
+        if trace is not None and trace >= 0.3 and fits is None:
+            option = "--estimate " + f"--first-row {first} " * bool(first)
             print("The second field is still faintly visible, so --estimate "
                   "can fill many of the\ngaps (needs numpy). Without it, only "
                   "bytes that were really received are used.")
+        elif trace is not None and trace >= 0.3 and fits \
+                and fits[0][0] >= MIN_FIT:
+            fit, path = fits[0]
+            option = "--estimate " + f"--first-row {first} " * bool(first)
+            if os.path.basename(path) != "faint-field.npz":
+                option += f"--model {quote(path)} "
+            print("The second field is still faintly visible, and "
+                  f"{os.path.basename(path)} reads it well, so\n--estimate "
+                  "can fill many of the gaps. Without it, only bytes that "
+                  "were really\nreceived are used.")
+        elif trace is not None and trace >= 0.3:
+            print("The second field is still faintly visible, but no model "
+                  f"reads it well enough yet\n(recover.py needs "
+                  f"{100 * MIN_FIT:.0f}%). train_estimate.py can train the "
+                  "model again with this\nrecording added (needs PyTorch). "
+                  "Put the recordings it learned from (see\nREADME.md) and "
+                  "their settings in front, so it keeps fitting them:\n\n"
+                  f"  {python} train_estimate.py {quoted} --lines "
+                  f"{rows[0]},{rows[1]} {geometry}"
+                  + f" --first-row {first}" * bool(first)
+                  + " -o models/faint-field.npz")
         elif trace is not None and trace >= 0.1:
             print("The traces of the second field are probably too weak for "
                   "--estimate.")

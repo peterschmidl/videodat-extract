@@ -172,8 +172,10 @@ block check  : 1 of 86 complete blocks have a correct checksum
 second field : clear traces (strength 0.61)
 
 Data is missing between the lines (deinterlaced or converted video): use recover.py
-The second field is still faintly visible, so --estimate can fill many of the
-gaps (needs numpy). Without it, only bytes that were really received are used.
+models       : faint-field.npz reads 96% of the known bits
+The second field is still faintly visible, and faint-field.npz reads it well, so
+--estimate can fill many of the gaps. Without it, only bytes that were really
+received are used.
 
   python3 recover.py WDR.mp4 --lines 0,2 --bit-width 8.032 --phase 33.8 --estimate -o out
 ```
@@ -182,7 +184,10 @@ A complete recording has four different data lines per frame (two fields with
 two lines each) and correct checksums; a deinterlaced one has only two lines.
 With three or more lines but wrong checksums, the lines are probably blended.
 `tune.py` then tries the included models and recommends one if it produces
-correct checksums.
+correct checksums. A row that only shows a weaker copy of the line above it does
+not count as a line of its own. If the second field is faintly visible,
+`tune.py` tests the included models in the same way as `recover.py` (see below)
+and recommends `--estimate` only if one of them fits.
 If the recording starts without a data signal, raise `--max-frames` (default
 600).
 
@@ -248,15 +253,22 @@ each other out, so a match alone proves little.
 This helps with pictures, text and sound, where single wrong bytes do little
 harm. Compressed files and programs will usually stay broken.
 
-A model only fits recordings that were converted in the same way as the one it
-was trained on. `recover.py` tests this with bytes it knows from the second copy
-of each block, and ignores the model if it does not fit. The included model was
-trained on the 1995 recording described below. To make one for another long
-recording (a graphics card helps):
+A model only fits recordings that were converted in a similar way to the ones
+it learned from. `recover.py` tests this with bytes it knows from the second
+copy of each block, and ignores the model if it does not fit. The included model
+learned from two recordings that were converted differently: March 1995
+(854x474, described below) and October 1994 (640x480). A model trained on only
+one of them read just 70 to 81 % of the bits of the other, too few to be used.
+The model trained on both reads 94 % of the March and 92 % of the October
+recording, on sections it did not learn from.
+
+If it does not fit another recording, train it again with that recording added
+to the ones it learned from, so that it keeps fitting them (a graphics card
+helps). `--bit-width` and `--phase`, and if they differ `--lines` and
+`--first-row`, take one value for each recording, in the same order:
 
 ```sh
-python train_estimate.py capture.mp4 --lines 0,2 --bit-width 8.02 --phase 35 -o models/mine.npz
-python recover.py capture.mp4 --estimate --model models/mine.npz -o out
+python train_estimate.py WDR.mp4 WDR_10_94.mp4 capture.mp4 --lines 0,2 --bit-width 8.032 5.962 8.02 --phase 33.8 28.1 35 -o models/faint-field.npz
 ```
 
 ## Blended lines (scaled recordings)
@@ -350,9 +362,9 @@ The transmission is named `WDRCC-03` and dated 11 March 1995:
 
 | File | Size | Received | Estimated | Still missing | Expected to be right |
 |---|---|---|---|---|---|
-| `WDRCC-03.VDB` (container, starts with a voice clip) | 911,872 bytes | 77.0 % | 19.1 % | 3.8 % | about 95 % |
+| `WDRCC-03.VDB` (container, starts with a voice clip) | 911,872 bytes | 77.0 % | 19.1 % | 3.9 % | about 95 % |
 | `WDRCC-03.IDX` | 378 bytes | 54.8 % | 12.4 % | 32.8 % | about 66 % |
-| `WDRCC-03.EXE` (LHa self-extracting archive) | 289,858 bytes | 76.3 % | 17.9 % | 5.8 % | about 92 % |
+| `WDRCC-03.EXE` (LHa self-extracting archive) | 289,858 bytes | 76.3 % | 17.8 % | 5.8 % | about 92 % |
 
 Without `--estimate`, only the bytes in the "Received" column are written and
 all others stay missing.
@@ -367,9 +379,9 @@ without framing errors. Part of the data is missing from the video:
 - Each block is sent only twice, and the second copy fills only part of the
   gaps of the first.
 
-On a section that was not used for training, the model read 94.6 % of the hidden
-bits correctly, and the stated certainty matched the real error rate within
-about two percentage points.
+On a section that was not used for training, the model read 94.7 % of the hidden
+bits correctly (92.4 % in the October 1994 recording), and the certainty it
+states matched the real error rate within half a percentage point.
 
 From this damaged `.VDB`, `extract_vdb.py` restores 41 of the 45 pages (a few of
 them empty or incomplete), 57 texts, 13 pictures, 2 documents and the opening
@@ -448,10 +460,10 @@ probably keep it from unpacking.
   `recover.py --estimate`.
 - `models/`: trained models for `estimate.py`.
   - `faint-field.npz` reads a faint second field (trained on the March 1995
-    recording, 854x474).
+    and October 1994 recordings, 854x474 and 640x480).
   - `blended-lines.npz` separates blended lines (trained on the June 1995
     recording, 642x480).
-- `train_estimate.py`: makes a model from a long recording.
+- `train_estimate.py`: makes a model from one or more long recordings.
 - `extract_vdb.py`: unpacks a `.VDB` database and rebuilds its pages.
 - `spelling.py`: corrects estimated letters of German texts with a word list,
   for `extract_vdb.py`.

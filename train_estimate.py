@@ -13,18 +13,25 @@ This is for captures that were scaled from 576 to 480 rows and still contain
 both fields, but blended together. It starts with a rough guess from the
 brightness levels and then learns from blocks with a correct checksum.
 
+Several recordings can be given at once. The model then learns from all of
+them in equal shares, so that one model fits all of them.
+--lines, --bit-width, --phase, --first-row, --adr and --skip then take one
+value per recording; a single value counts for all of them.
+
 Two sections are kept out of the training: one to choose the best state of the
 network, one for the final, honest accuracy figure. --skip keeps out more.
 
 Needs numpy and PyTorch; a graphics card makes it much faster.
 
-    python train_estimate.py WDR.mp4 -o models/faint-field.npz
+    python train_estimate.py WDR.mp4 WDR_10_94.mp4 --bit-width 8.032 5.962 \\
+        --phase 33.8 28.1 -o models/faint-field.npz
     python train_estimate.py WDR_6_95.mp4 --all-lines --bit-width 6.155 \\
         --phase 22.4 -o models/blended-lines.npz
 """
 import argparse
 import collections
 import itertools
+import os
 import sys
 import time
 
@@ -352,17 +359,19 @@ def top_rows(buf, width, first):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Train a model for recover.py --estimate.")
-    ap.add_argument("input")
+    ap.add_argument("input", nargs="+", help="one or more recordings")
     ap.add_argument("-o", "--output", default="model.npz")
-    ap.add_argument("--lines", default="0,2")
-    ap.add_argument("--bit-width", type=float, default=8.02)
-    ap.add_argument("--phase", type=float, default=35.0)
-    ap.add_argument("--adr", type=lambda v: int(v, 16))
-    ap.add_argument("--first-row", type=int, default=0, metavar="N",
+    ap.add_argument("--lines", nargs="+", default=["0,2"])
+    ap.add_argument("--bit-width", nargs="+", type=float, default=[8.02])
+    ap.add_argument("--phase", nargs="+", type=float, default=[35.0])
+    ap.add_argument("--adr", nargs="+", type=lambda v: int(v, 16),
+                    default=[None])
+    ap.add_argument("--first-row", nargs="+", type=int, default=[0],
+                    metavar="N",
                     help="picture row where the data lines begin (default: 0)")
     ap.add_argument("--minutes", type=float, default=10,
                     help="training time (default: 10)")
-    ap.add_argument("--skip", default="", metavar="FIRST-LAST",
+    ap.add_argument("--skip", nargs="+", default=[""], metavar="FIRST-LAST",
                     help="more frames to keep out, e.g. of a test clip")
     ap.add_argument("--all-lines", action="store_true",
                     help="read all four lines of a frame (scaled captures "
@@ -374,21 +383,101 @@ def main(argv=None):
                          "looks at (default: 2)")
     args = ap.parse_args(argv)
 
+    # one setting per recording
+    settings = []
+    for i, path in enumerate(args.input):
+        one = argparse.Namespace(**vars(args))
+        one.input = path
+        for name in ("lines", "bit_width", "phase", "adr", "first_row",
+                     "skip"):
+            values = getattr(args, name)
+            if len(values) not in (1, len(args.input)):
+                ap.error(f"--{name.replace('_', '-')} needs one value or one "
+                         "per recording")
+            setattr(one, name, values[i if len(values) > 1 else 0])
+        settings.append(one)
+
     require_ffmpeg()
-    dims = probe_dimensions(args.input)
-    if dims is None:
+    dims = [probe_dimensions(one.input) for one in settings]
+    if None in dims:
         ap.error("cannot probe input")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(0)
     if args.all_lines:
-        train_all_lines(args, *dims, device)
+        if len(settings) > 1:
+            ap.error("--all-lines learns from one recording only")
+        train_all_lines(settings[0], *dims[0], device)
         return 0
 
+    parts = [faint_data(one, width, device)
+             for one, (width, _) in zip(settings, dims)]
+    net = Net(args.channels, args.depth).to(device)
+    opt = torch.optim.AdamW(net.parameters(), 2e-3, weight_decay=0.1)
+    share = 192 // len(parts)
+    best, step, start = (0, None, 1.0), 0, time.time()
+    while (done := (time.time() - start) / (60 * args.minutes)) < 1:
+        for g in opt.param_groups:
+            g["lr"] = 2e-3 * min(1, step / 500) * max(
+                0.01, np.cos(done * np.pi / 2) ** 2)
+        net.train()
+        # every recording has the same share of each batch
+        x, bits = [], []
+        for data, train, _, _ in parts:
+            idx = train[torch.randint(len(train), (share,), device=device)]
+            x.append(data.batch(idx, vary=True))
+            bits.append(data.bits[idx])
+        loss, count = per_frame(net(torch.cat(x)), torch.cat(bits))
+        # each frame counts for the position that fits it best; frames that
+        # fit none were placed wrongly and are left out
+        mean = torch.where(count > 0, loss / count.clamp(min=1), 9.0)
+        low, pick = mean.min(1, keepdim=True)
+        use = low < (9 if step < 600 else 0.75 if step < 1500 else 0.6)
+        total = (loss.gather(1, pick) * use).sum() \
+            / (count.gather(1, pick) * use).sum().clamp(min=1)
+        opt.zero_grad()
+        total.backward()
+        opt.step()
+        step += 1
+        if step % 500 == 0 and step >= 1000:
+            tests = [test(net, data, val) for data, _, val, _ in parts]
+            score = np.mean([t[0] for t in tests])
+            if score > best[0]:
+                # certainty: makes "90 % sure" come true in 90 % of cases
+                logits = torch.cat([t[1] for t in tests])
+                true = torch.cat([t[2] for t in tests])
+                sign = torch.where(true == 1, 1.0, -1.0) * logits
+                certainty = min(np.arange(0.4, 1.5, 0.05), key=lambda c:
+                                F.softplus(-sign * c).mean().item())
+                best = (score, {k: v.clone() for k, v in
+                                net.state_dict().items()}, certainty)
+            if step % 2500 == 0:
+                print(f"step {step:6}  : {100 * score:.2f}% of bits right "
+                      f"(best {100 * best[0]:.2f}%)", flush=True)
+    if best[1] is None:
+        sys.exit("training time too short")
+    net.load_state_dict(best[1])
+    scores = []
+    for one, (data, _, _, final) in zip(settings, parts):
+        score, logits, _ = test(net, data, final)
+        said = torch.sigmoid(logits.abs() * best[2]).mean().item()
+        scores.append(score)
+        print(f"final test   : {100 * score:.2f}% of bits right on unseen "
+              f"frames of {os.path.basename(one.input)} (the model expects "
+              f"{100 * said:.2f}%)")
+    lines = sorted({one.lines for one in settings})
+    save(args, net, np.float32(best[2]), np.mean(scores), ";".join(lines))
+    return 0
+
+
+def faint_data(args, width, device):
+    """Picture rows and the bits of the faint field known from the other copy
+    of each block: (Data, frames to train on, to choose, for the final
+    test)."""
     rows = []
     mixes = [recover.parse_mix(v) for v in args.lines.split(",")]
     frames = list(recover.read_lines(
-        args.input, dims[0], mixes, args.phase, args.bit_width,
-        lambda buf: rows.append(top_rows(buf, dims[0], args.first_row)),
+        args.input, width, mixes, args.phase, args.bit_width,
+        lambda buf: rows.append(top_rows(buf, width, args.first_row)),
         args.first_row + ROWS))
     recover.DATA_ADR = args.adr if args.adr is not None \
         else recover.detect_adr(frames)
@@ -413,56 +502,13 @@ def main(argv=None):
             part[a:b + 1] = False
     train, val, final = (torch.from_numpy(np.where(m & usable)[0]).to(device)
                          for m in (keep, val, final))
-    print(f"frames       : {n}, for training {len(train)}, "
-          f"for choosing {len(val)}, for the final test {len(final)}")
+    print(f"{os.path.basename(args.input)}: {n} frames, for training "
+          f"{len(train)}, for choosing {len(val)}, for the final test "
+          f"{len(final)}", flush=True)
     if len(train) < 5000 or not len(val) or not len(final):
         sys.exit("not enough known data in this recording")
-
-    data = Data(np.stack(rows), bits, args.phase, args.bit_width, device)
-    del rows
-    net = Net(args.channels, args.depth).to(device)
-    opt = torch.optim.AdamW(net.parameters(), 2e-3, weight_decay=0.1)
-    best, step, start = (0, None, 1.0), 0, time.time()
-    while (done := (time.time() - start) / (60 * args.minutes)) < 1:
-        for g in opt.param_groups:
-            g["lr"] = 2e-3 * min(1, step / 500) * max(
-                0.01, np.cos(done * np.pi / 2) ** 2)
-        net.train()
-        idx = train[torch.randint(len(train), (192,), device=device)]
-        loss, count = per_frame(net(data.batch(idx, vary=True)),
-                                data.bits[idx])
-        # each frame counts for the position that fits it best; frames that
-        # fit none were placed wrongly and are left out
-        mean = torch.where(count > 0, loss / count.clamp(min=1), 9.0)
-        low, pick = mean.min(1, keepdim=True)
-        use = low < (9 if step < 600 else 0.75 if step < 1500 else 0.6)
-        total = (loss.gather(1, pick) * use).sum() \
-            / (count.gather(1, pick) * use).sum().clamp(min=1)
-        opt.zero_grad()
-        total.backward()
-        opt.step()
-        step += 1
-        if step % 500 == 0 and step >= 1000:
-            score, logits, true = test(net, data, val)
-            if score > best[0]:
-                # certainty: makes "90 % sure" come true in 90 % of cases
-                sign = torch.where(true == 1, 1.0, -1.0) * logits
-                certainty = min(np.arange(0.4, 1.5, 0.05), key=lambda c:
-                                F.softplus(-sign * c).mean().item())
-                best = (score, {k: v.clone() for k, v in
-                                net.state_dict().items()}, certainty)
-            if step % 2500 == 0:
-                print(f"step {step:6}  : {100 * score:.2f}% of bits right "
-                      f"(best {100 * best[0]:.2f}%)", flush=True)
-    if best[1] is None:
-        sys.exit("training time too short")
-    net.load_state_dict(best[1])
-    score, logits, true = test(net, data, final)
-    said = torch.sigmoid(logits.abs() * best[2]).mean().item()
-    print(f"final test   : {100 * score:.2f}% of bits right on unseen frames "
-          f"(the model expects {100 * said:.2f}%)")
-    save(args, net, np.float32(best[2]), score, args.lines)
-    return 0
+    return Data(np.stack(rows), bits, args.phase, args.bit_width, device), \
+        train, val, final
 
 
 if __name__ == "__main__":
