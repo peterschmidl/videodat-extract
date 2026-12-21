@@ -60,6 +60,7 @@ from main import probe_dimensions, require_ffmpeg
 
 FRAME_BYTES = 40                # 2 fields x 2 lines x 10 bytes
 BLOCK_SPACING = 268             # average, including the secondary channel
+SURE_GAP = 6                    # cost up to which Timeline.slack() is trusted
 DATA_ADR = 0x86                 # data channel; main() detects the real one
 AUX_ADR = 0x01                  # secondary (KEY 5/6) channel
 
@@ -192,6 +193,28 @@ def lbn_steps():
     return steps
 
 
+def cut_header(a):
+    """Position of a data block header of which the lines of a frame hold only
+    a part: its beginning at their end, or its end at their beginning (then
+    the position is negative)."""
+    n, head = len(a), [0x56, 0xAE, DATA_ADR]
+    for i in range(n - 2):
+        if a[i:i + 3] == head and (i + 3 == n or a[i + 3] is None):
+            return i
+    if a[-2:] == head[:2]:
+        return n - 2
+    # SYS, LBN and KEY follow. SYS holds the length code (8: 255 bytes) and,
+    # like LBN, counts the groups of blocks; KEY is 4 for data.
+    for cut in (1, 2, 3):
+        if a[:3 - cut] != head[cut:]:
+            continue
+        sys_byte, lbn, key = a[3 - cut:6 - cut]
+        if None not in (sys_byte, lbn) and sys_byte & 0x8F == 0x88 and \
+                sys_byte >> 4 & 7 == (lbn + 1) // 4 % 8 and key == 4:
+            return -cut
+    return None
+
+
 class Timeline:
     """Maps captured frames to their true frame number in the broadcast."""
 
@@ -213,6 +236,9 @@ class Timeline:
                             (a[i + 3] >> 4 & 7) != (lbn + 1) // 4 % 8:
                         lbn = None
                     self.anchors.append((f, i, a[i + 2], a[i + 3], lbn))
+        # headers of which only a part is visible: {frame: position}
+        self.cuts = {f: i for f, i in enumerate(map(cut_header, frames))
+                     if i is not None}
         self.dist = build_distances()
         # A transmission begins 0 0 1 2 1 2: the transmission header (block 0)
         # and the first file header (block 1) are 32-byte blocks, both sent
@@ -252,6 +278,38 @@ class Timeline:
                 if best is None or cost < best[0]:
                     best = (cost, s, hit[1:])
         return best
+
+    def between(self, x, y, gap):
+        """The partly visible headers between two complete ones, as
+        [(frame, frames missing since the header before it)].
+
+        The headers x and y tell how many frames are missing between them,
+        these tell where."""
+        if not gap or gap[0] > SURE_GAP or any(gap[2][1:]) or \
+                wire_len(x[3]) != 263:
+            return []           # only for a row of full data blocks
+        found = collections.defaultdict(list)       # block -> [(missing, f)]
+        for f in range(x[0] + 1, y[0]):
+            if f not in self.cuts or self.repeat[f]:
+                continue
+            d = ((self.base[f] - self.base[x[0]]) * FRAME_BYTES
+                 + self.cuts[f] - x[1])
+            for n in sorted(range(1, gap[2][0] + 1),
+                            key=lambda n: abs(263 * n - d)):
+                missing, rest = divmod(263 * n - d, FRAME_BYTES)
+                if rest == 0 and abs(missing) <= 2:
+                    found[n].append((missing, f))
+                    break
+        # A few other bytes look like a header by chance. Where two places
+        # claim to be the same one, the one that needs no shift is right.
+        out, done = [], 0
+        for n in sorted(found):
+            best = min(found[n], key=lambda v: abs(v[0]))[0]
+            for missing, f in found[n]:
+                if missing == best and (not out or f > out[-1][0]):
+                    out.append((f, missing - done))
+                    done = missing
+        return out
 
     def fit_periodic_drops(self, fps):
         """A 25 -> x fps conversion drops frames at a fixed period."""
@@ -308,24 +366,34 @@ class Assembler:
         tl = self.tl
         self.slot = [None if tl.repeat[f] else tl.base[f] for f in range(tl.n)]
         self.gaps = []
-        shift, done = 0, 0
+        steps = []              # (header, next header, frames missing)
+        self.held = set()       # frames whose place follows from a header
         for k, (x, y) in enumerate(zip(tl.anchors, tl.anchors[1:])):
             gap = tl.slack(x, y, k in tl.start)
             self.gaps.append(gap)
-            s = gap[1] if gap else 0
-            q = y[0]
+            if gap and gap[0] <= SURE_GAP:
+                self.held |= {x[0], y[0]}
+            s, last = gap[1] if gap else 0, x[0]
+            for f, missing in tl.between(x, y, gap):
+                steps.append((last, f, missing))
+                self.held.add(f)
+                s, last = s - missing, f
+            steps.append((last, y[0], s))
+        shift, done = 0, 0
+        for first, last, s in steps:
+            q = last
             if s < 0:           # surplus frames: cut at the repeated ones
-                reps = [f for f in range(x[0] + 1, y[0] + 1) if tl.repeat[f]]
+                reps = [f for f in range(first + 1, last + 1) if tl.repeat[f]]
                 if reps:
                     q = reps[0] + 1
             for f in range(done, q):
                 if self.slot[f] is not None:
                     self.slot[f] += shift
             shift += s
-            for f in range(q, y[0]):
+            for f in range(q, last):
                 if self.slot[f] is not None:
                     self.slot[f] += shift
-            done = max(done, y[0])
+            done = max(done, last)
         for f in range(done, tl.n):
             if self.slot[f] is not None:
                 self.slot[f] += shift
@@ -466,7 +534,9 @@ class Assembler:
     # -- fine placement ----------------------------------------------------
     def refine(self, blocks):
         """Frames next to a hole may belong into the hole. The other copy of
-        the same block decides."""
+        the same block decides. If both copies are misplaced in the same way,
+        they agree as well, so headers count too: frames with a header stay
+        where they are, and no other frame can lie on top of one."""
         copies = collections.defaultdict(list)
         for pos, num, _, size in blocks:
             copies[num].append((pos, size))
@@ -483,8 +553,19 @@ class Assembler:
                         if lo < hi:
                             twins[t].append((lo, hi, p2 - p))
 
+        heads = {}              # stream position -> byte of a block header
+        for pos, num, sys_byte, _ in blocks:
+            for i, v in enumerate((0x56, 0xAE, DATA_ADR,
+                                   0x80 | (num + 1) // 4 % 8 << 4
+                                   | sys_byte & 15, num & 255)):
+                heads[pos + i] = v
+
         def score(f, t):
             total, row = 0, self.tl.frames[f]
+            for i in range(self.seen):
+                v = heads.get(t * FRAME_BYTES + i)
+                if None not in (v, row[i]):
+                    total += 1 if v == row[i] else -10
             for lo, hi, delta in twins.get(t, ()):
                 for i in range(lo, hi):
                     if row[i] is not None:
@@ -505,7 +586,7 @@ class Assembler:
                 gain = 0
                 for k in range(1, 40):
                     f = self.at.get(hole + way * k)
-                    if f is None:
+                    if f is None or f in self.held:
                         break
                     t = hole + way * k
                     gain += score(f, t - way) - score(f, t)

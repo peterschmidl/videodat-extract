@@ -327,7 +327,7 @@ Keep the `.IDX`, `.missing.txt` and `.estimated.txt` files next to the `.VDB`.
 The tool uses them to find records with a damaged header and to see which bytes
 it can trust. In the pictures, a single wrong control byte would garble
 everything after it, so the tool looks for the reading in which all rows come
-out complete. With many gaps this takes a few minutes.
+out complete and fit the rows above. With many gaps this takes several minutes.
 
 How damage shows in the result:
 
@@ -346,11 +346,18 @@ How damage shows in the result:
   texts and the damage of the March 1995 recording, the correction repaired
   about half of the damaged words (826 of 1,756) and spoiled one correct word
   for every 24 it repaired. The `.VDB` itself is not changed.
-- Pixels that were never received are copied from the row above.
+- Pixels that were never received are copied from the row above. Gaps in the
+  colour table of a photo are filled with colours that fit the neighbouring
+  pixels.
+- In a piece of music (`.cmf`), a single wrong byte would make a player fall
+  silent for minutes. The tool therefore changes damaged bytes so that the
+  events can be read up to the end, and prints how many it changed. Single
+  notes can still be wrong. The `.VDB` keeps the original bytes.
 - If the size of a picture was not received, the tool tries the sizes of the
   other pictures in the file as well.
-- Records whose header is unreadable are left out. The tool prints how many
-  bytes this affects.
+- A text whose header is unreadable is recognized by its contents. Other records
+  without a readable header are left out. The tool prints how many bytes this
+  affects.
 - Grey areas on a page stand for texts or pictures that are missing. Small grey
   squares are symbols that were part of the original viewer program.
 - Records that were replaced by a newer version but are still in the file are
@@ -373,9 +380,9 @@ The transmission is named `WDRCC-03` and dated 11 March 1995:
 
 | File | Size | Received | Estimated | Still missing | Expected to be right |
 |---|---|---|---|---|---|
-| `WDRCC-03.VDB` (container, starts with a voice clip) | 911,872 bytes | 77.0 % | 19.1 % | 3.9 % | about 95 % |
+| `WDRCC-03.VDB` (container, starts with a voice clip) | 911,872 bytes | 77.1 % | 19.2 % | 3.7 % | about 95 % |
 | `WDRCC-03.IDX` | 378 bytes | 54.8 % | 12.4 % | 32.8 % | about 66 % |
-| `WDRCC-03.EXE` (LHa self-extracting archive) | 289,858 bytes | 76.3 % | 17.8 % | 5.8 % | about 92 % |
+| `WDRCC-03.EXE` (LHa self-extracting archive) | 289,858 bytes | 76.4 % | 18.0 % | 5.6 % | about 92 % |
 
 Without `--estimate`, only the bytes in the "Received" column are written and
 all others stay missing.
@@ -395,7 +402,7 @@ bits correctly (92.4 % in the October 1994 recording), and the certainty it
 states matched the real error rate within half a percentage point.
 
 From this damaged `.VDB`, `extract_vdb.py` restores 41 of the 45 pages (a few of
-them empty or incomplete), 57 texts, 13 pictures, 2 documents and the opening
+them empty or incomplete), 60 texts, 14 pictures, 2 documents and the opening
 sound. Most texts read well, with single wrong or missing letters. The photos
 are clearly recognisable. The drawings with 16 colours suffer more, because they
 are packed more tightly.
@@ -421,23 +428,21 @@ by itself. The transmission is named `WDRCC-10`, the database is dated
 
 | File | Size | Received | Estimated | Still missing |
 |---|---|---|---|---|
-| `WDRCC-10.VDB` | 925,056 bytes | 75.5 % | 21.3 % | 3.2 % |
+| `WDRCC-10.VDB` | 925,056 bytes | 75.6 % | 21.4 % | 3.0 % |
 | index (name not received, written as `____________`) | 765 bytes | 25.4 % | 10.6 % | 64.1 % |
-| `WDRCC-10.EXE` (written as `WDRCC-10.E__`) | 165,843 bytes | 76.9 % | 18.5 % | 4.5 % |
+| `WDRCC-10.EXE` (written as `WDRCC-10.E__`) | 165,843 bytes | 77.1 % | 18.6 % | 4.3 % |
 
 This recording is worse than the one from March 1995: it has a lower
 resolution, so neighbouring bits run into each other. Of the bytes received
-twice, 1.55 % differ in one bit (0.17 % in March). `recover.py` therefore reads
-the clear lines again with a filter, which lowers this to 0.34 %.
+twice, 1.49 % differ in one bit (0.17 % in March). `recover.py` therefore reads
+the clear lines again with a filter, which lowers this to 0.28 %.
 
-From this `.VDB`, `extract_vdb.py` restores 52 pages, 68 texts, 19 pictures, the
+From this `.VDB`, `extract_vdb.py` restores 52 pages, 73 texts, 20 pictures, the
 opening voice clip and a piece of music. About 3 % of the characters in the
-texts are missing. Do not expect clean pictures: most are easy to recognize and
-the text in them is mostly readable, but in the large screenshots many rows are
-shifted sideways, and one drawing is largely destroyed. Four places with 65,280
-bytes in total are left out, because the headers of their records are
-unreadable. The largest one is probably a photo. The index is too damaged to be
-used, but it is not needed.
+texts are missing. Do not expect clean pictures: all but one are easy to
+recognize and the text in them is mostly readable, but in some of the large
+screenshots, groups of rows are still shifted sideways, and one drawing is
+largely destroyed. The index is too damaged to be used, but it is not needed.
 
 ## Worked example: a recording with blended lines
 
@@ -483,10 +488,10 @@ probably keep it from unpacking.
   second field is much fainter.
 - Where the two copies of a block disagree, some recovered bytes may be wrong.
   In the 1995 recording this affects about 280 of 4,740 blocks.
-- Next to a dropped frame, `recover.py` cannot always tell where exactly the frame
-  is missing. Some bytes are then written 32 or 40 positions too early, although
-  they count as received. In one picture that was sent in two versions, this
-  affected about 1 % of the bytes.
+- Where a frame was dropped, the headers of the blocks tell `recover.py` how many
+  frames are missing between two of them, but not always which ones. Some bytes
+  are then written 40 positions too early, although they count as received. In one
+  picture that was sent in two versions, this affects about 0.5 % of the bytes.
 - `extract_vdb.py` has been tested with three real databases (October 1994,
   March and June 1995). Programme entries, monochrome pictures on pages and
   older picture formats are only supported as far as the format description

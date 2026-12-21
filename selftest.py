@@ -16,6 +16,7 @@ needs ffmpeg and numpy.
 The last tests pack pictures and a small database and check extract_vdb.py with
 intact and damaged copies of them. They need numpy.
 """
+import collections
 import os
 import random
 import re
@@ -227,6 +228,41 @@ def test_start():
     assert len(got) == len(content), f"{len(got)} bytes"
     assert all(got[i] == v for i, v in enumerate(content) if i not in gaps)
     print("SELFTEST PASSED: recover.py at the start of a transmission")
+
+
+def test_dropped_frames():
+    """Each copy of a block lost a frame. Which one is not always known, but
+    every frame that shows a header, or a part of one, has a certain place."""
+    import recover
+
+    content = random.Random(8).randbytes(255 * 40)
+    frames = wrong = sure = 0
+    for lead in range(5, 45, 2):
+        stream = b"\xFF" * lead + wdr_stream(content)
+        whole = [list(stream[i:i + 20].ljust(20, b"\0"))
+                 for i in range(0, len(stream), 40)]
+        headers = [m.start() for m in re.finditer(b"\x56\xAE\x86", stream)
+                   if stream[m.start() + 5] == 4]
+        copies = [p for p in headers if stream[p + 4] == 13]
+        # the first 20 of 40 bytes are visible, at least three are needed
+        shown = {(p + 3) // 40 for p in headers if (p + 3) % 40 <= 20}
+        assert len(copies) == 2
+        for at in range(20, 250, 40):
+            gone = {(p + at) // 40 for p in copies}
+            kept = [k for k in range(len(whole)) if k not in gone]
+            timeline = recover.Timeline([whole[k] for k in kept])
+            place = recover.Assembler(timeline, collections.Counter())
+            place.run()
+            first = place.slot[0] - kept[0]
+            bad = [k for slot, k in zip(place.slot, kept)
+                   if slot is not None and slot - first != k]
+            frames += len(kept)
+            wrong += len(bad)
+            sure += len(shown.intersection(bad))
+    print(f"dropped frames: {wrong} of {frames} frames at a wrong place, "
+          f"{sure} of them with a header")
+    assert sure == 0
+    print("SELFTEST PASSED: recover.py with dropped frames")
 
 
 def test_clear_lines():
@@ -608,6 +644,185 @@ def test_damaged_headers():
     print("SELFTEST PASSED: extract_vdb.py with damaged headers")
 
 
+def test_lost_header():
+    """A misplaced frame can put other bytes where the header of a text should
+    be. Its place and number follow from the neighbours."""
+    try:
+        import numpy as np
+    except ImportError:
+        print("test of a lost header skipped: numpy not found")
+        return
+    import extract_vdb
+
+    class Damaged:
+        def part(self, start, end):
+            return bytes(self.data[start:end]), self.sure[start:end]
+
+    rnd = random.Random(11)
+    texts = [bytes(rnd.choice(b"abcdefghij klmn. ") for _ in range(400 + n))
+             for n in range(6)]
+    data, offsets = b"", []
+    for n, text in enumerate(texts):
+        offsets.append(len(data))
+        data += struct.pack("<IHHI", len(text), 0, n + 1, 0x014 << 20) + text
+        data += bytes(-len(data) % 16)
+    source = Damaged()
+    source.data, source.sure = bytearray(data), np.ones(len(data))
+    at = offsets[3]
+    source.data[at:at + 12] = b"some letters"
+    records = extract_vdb.find_records(source, {})
+    assert [(r.offset, r.number, r.kind) for r in records] == [
+        (o, n + 1, "text") for n, o in enumerate(offsets)]
+    assert all(r.data.startswith(text) for r, text in zip(records, texts))
+    print("SELFTEST PASSED: extract_vdb.py with a lost header")
+
+
+def test_row_above():
+    """In an uneven picture with many estimated bytes, a wrong length moves
+    the rest of the row. The next rows must be at their right place again."""
+    try:
+        import numpy as np
+    except ImportError:
+        print("test of damaged rows skipped: numpy not found")
+        return
+    import extract_vdb
+
+    class Damaged:
+        pass
+
+    rings = (45, 35, 25, 40), (95, 45, 30, 90), (70, 70, 22, 160)
+    picture = [[255] + [0] * 149 for _ in range(100)]
+    for y, row in enumerate(picture):
+        for cx, cy, radius, colour in rings:
+            for x in range(150):
+                d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
+                if abs(d - radius) < 2.5 or \
+                        d < radius - 8 and (x + y) % 9 < 3:
+                    row[x] = colour + int(d) % 3
+    data = pack_picture(picture, 255, bytes(720))
+    share = []
+    for seed in range(2):
+        rnd = np.random.default_rng(2 * seed)
+        record = Damaged()
+        broken, record.sure = bytearray(data), np.ones(len(data))
+        for at in range(760, len(data) - 12, 40):
+            record.sure[at:at + 10] = 0.85
+            for i in range(at, at + 10):
+                if rnd.random() < 0.15:
+                    broken[i] ^= 1 << rnd.integers(8)
+        record.data = bytes(broken)
+        same = extract_vdb.Picture(record).image == np.array(picture)
+        share.append((same.mean(1) > 0.8).mean())
+    print("damaged rows: {:.0%} and {:.0%} at their place".format(*share))
+    assert min(share) > 0.9
+    print("SELFTEST PASSED: extract_vdb.py with damaged rows")
+
+
+def test_colours():
+    """Gaps in the colour table of a photo are filled from its neighbouring
+    pixels. In a drawing, they stay as they are."""
+    try:
+        import numpy as np
+    except ImportError:
+        print("test of missing colours skipped: numpy not found")
+        return
+    import extract_vdb
+
+    class Damaged:
+        pass
+
+    rnd = random.Random(10)
+    photo = [[16 + (x + 2 * y) % 200 // 4 * 4 + rnd.randrange(20)
+              for x in range(200)] for y in range(60)]
+    drawing = [[16 + (x // 20 + y // 20) * 7 % 220 for x in range(200)]
+               for y in range(60)]
+    table = bytes(v for i in range(240)
+                  for v in (i // 4, 50 - i // 6, 10 + i // 5))
+    for name, pixels in ("photo", photo), ("drawing", drawing):
+        record = Damaged()
+        record.data = pack_picture(pixels, 255, table)
+        record.sure = np.ones(len(record.data))
+        want = np.array(extract_vdb.Picture(record).palette)
+        data = bytearray(record.data)
+        for at in range(14 + 40, 14 + 600, 60):     # four colours each
+            data[at:at + 12], record.sure[at:at + 12] = bytes(12), 0
+        data[14 + 30] ^= 32                         # estimated, but wrong
+        record.sure[14 + 30] = 0.8
+        record.data = bytes(data)
+        picture = extract_vdb.Picture(record)
+        got, used = np.array(picture.palette), np.unique(picture.image)
+        worst = abs(got - want)[used].max()
+        print(f"missing colours in a {name}: largest error {worst} of 255")
+        assert worst < 40 if name == "photo" else worst > 100
+    print("SELFTEST PASSED: extract_vdb.py with missing colours")
+
+
+def test_music():
+    """A damaged tune has to keep its length."""
+    try:
+        import numpy as np
+    except ImportError:
+        print("test of damaged music skipped: numpy not found")
+        return
+    import extract_vdb
+
+    class Damaged:
+        pass
+
+    def play(data):
+        """(events, length and longest pause in ticks) as a player reads it"""
+        at, status = int.from_bytes(data[8:10], "little"), 0
+        events = length = longest = 0
+        while at < len(data):
+            wait = 0
+            while at < len(data) - 1 and data[at] & 0x80:
+                wait = (wait | data[at] & 127) << 7
+                at += 1
+            wait |= data[at]
+            length, longest = length + wait, max(longest, wait)
+            at += 1
+            if at < len(data) and data[at] & 0x80:
+                status = data[at]
+                at += 1
+            if status == 0xFF:
+                break
+            events += 1
+            at += 1 if status >> 4 in (0xC, 0xD) else 2
+        return events, length, longest
+
+    rnd = random.Random(9)
+    good = (b"CTMF\1\1" + struct.pack("<HHHH", 56, 72, 48, 96) + bytes(6)
+            + bytes([1] * 16) + struct.pack("<HH", 1, 120)).ljust(72, b"\0")
+    start, last = len(good), 0
+    for _ in range(1500):
+        status = 0x90 + rnd.choice((0, 0, 0, 1, 2))
+        good += bytes([rnd.choice((0, 0, 6, 12, 12, 24))])
+        good += bytes([status] if status != last else [])
+        good += bytes([rnd.randrange(40, 80), rnd.choice((0, 90, 127))])
+        last = status
+    good += b"\0\xFF\x2F\0"
+
+    record = Damaged()
+    record.data, record.sure = good, np.ones(len(good))
+    assert extract_vdb.repair_music(record) == (good, 0)
+    broken = bytearray(good)
+    for at in range(start + 60, len(good) - 40, 40):
+        record.sure[at:at + 12] = 0.9
+        for i in range(at, at + 12):
+            if rnd.random() < 0.1:
+                broken[i] ^= 1 << rnd.randrange(8)
+        if at % 5 == 0:
+            broken[at + 20:at + 22] = bytes(2)
+            record.sure[at + 20:at + 22] = 0
+    record.data = bytes(broken)
+    repaired, changed = extract_vdb.repair_music(record)
+    want, got = play(good), play(repaired)
+    print(f"damaged music: {play(broken)} -> {got}, should be {want}")
+    assert changed and got[0] == want[0]
+    assert abs(got[1] / want[1] - 1) < 0.1 and got[2] < 128
+    print("SELFTEST PASSED: extract_vdb.py with damaged music")
+
+
 def test_spelling():
     """Wrong bits of estimated letters are corrected; what was received, names,
     abbreviations, numbers and unclear cases stay."""
@@ -716,10 +931,15 @@ if __name__ == "__main__":
     main()
     test_recover()
     test_start()
+    test_dropped_frames()
     test_clear_lines()
     test_blended()
     test_row_lengths()
     test_picture_version()
     test_damaged_headers()
+    test_lost_header()
+    test_row_above()
+    test_colours()
+    test_music()
     test_spelling()
     test_database()

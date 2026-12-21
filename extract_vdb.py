@@ -189,7 +189,7 @@ def find_records(src, index):
                        if v and at + i < end and data[at + i] == v)
 
     chain = {end: (0.0, None, 0, 0, 0)}
-    starts, totals = [end], [0.0]
+    starts, totals, blind = [end], [0.0], [False]
     for o in range((end - 13) // 16 * 16, -1, -16):
         if any(sure[o + i] == 1 and data[o + i] for i in (4, 5, 8, 9)) \
                 and o not in index:
@@ -197,7 +197,7 @@ def find_records(src, index):
         cost = differs(o + 4, b"\0\0") + differs(o + 8, b"\0\0")
         cost -= sure[o + 4:o + 12].sum() / 2
         if not sure[o + 4:o + 12].any():
-            cost += 6               # nothing speaks for a record here
+            cost += 6               # only the contents can speak for it
         best = 99.0, 0
         for kind, name in KINDS.items():
             # contents of an unexpected type are possible, but rare
@@ -224,10 +224,13 @@ def find_records(src, index):
         # beginning of the next text ...
         nexts, total = np.array(starts), np.array(totals)
         n = np.maximum(0, nexts[:, None] - o - 12 - np.arange(16))
+        # (where nothing was received at the next start, the length has to
+        # lead there exactly)
+        weak = 1 + 2 * np.array(blind)[:, None]
         fit = total + sum(
             np.array([byte_cost(sure[o + i], data[o + i], v)
-                      * (3 if sure[o + i] == 1 else 1)
                       for v in range(256)])[n >> 8 * i & 255]
+            * (3 if sure[o + i] == 1 else weak)
             for i in range(4)).T
         k, j = np.unravel_index(fit.T.argmin(), n.shape)
         best = fit[j, k], starts[k], int(n[k, j])
@@ -239,6 +242,7 @@ def find_records(src, index):
         chain[o] = best[0] + cost, best[1], best[2], number, flags
         starts.append(o)
         totals.append(best[0] + cost)
+        blind.append(not sure[o + 4:o + 16].any() and o not in index)
     if 0 not in chain or len(chain) < 3:
         sys.exit("error: this does not look like a VideoDat database")
     out, o = [], 0
@@ -247,7 +251,31 @@ def find_records(src, index):
         out.append(Record(o, min(n, end - o - 12), number, flags, src,
                           o in index or sure[o + 6:o + 8].min() > 0.95))
         o = following
+    out = sorted(out + lost_texts(src, out), key=lambda r: r.offset)
     repair_numbers(out)
+    return out
+
+
+def lost_texts(src, records):
+    """Gaps between the records that hold a text without a readable header."""
+    out = []
+    for a, b in zip(records, records[1:]):
+        start = (a.offset + 12 + len(a.data) + 15) // 16 * 16
+        size = b.offset - start - 12
+        if size < 32:
+            continue
+        data, sure = src.part(start + 12, b.offset)
+        known = [v for v, s in zip(data, sure) if s > 0]
+        if len(known) < size / 2 or \
+                sum(v >= 32 or v in b"\r\n" for v in known) < 0.95 * len(known):
+            continue
+        # up to 15 bytes of padding follow; the length was read in part
+        head, head_sure = src.part(start, start + 4)
+        length = min(range(size, max(0, size - 16), -1), key=lambda n: sum(
+            byte_cost(s, v, w)
+            for s, v, w in zip(head_sure, head, n.to_bytes(4, "little"))))
+        flags = next(k for k, name in KINDS.items() if name == "text") << 20
+        out.append(Record(start, length, 0, flags, src, False))
     return out
 
 
@@ -273,6 +301,14 @@ BEAM = 18.0                     # how much worse than the best is still tried
 GIVE_UP = 14.0                  # penalty for declaring a row unreadable
 RARE = 1e-4                     # share of rows with the unusual length
 SPLIT = 2.0                     # penalty for a split run at the end of a row
+TRUST = 0.5                     # weight of a comparison with the rows above
+RUN = 3.0                       # ... in which a run counts like 3 pixels
+CAP = 6.0                       # ... and which costs a row no more than this
+START = 0.7                     # weight of a row's usual beginning
+FEW = 10.0                      # so many rows are needed to know what is usual
+PHOTO = 0.6                     # share of pixels that differ from the next one
+                                # (photos 0.7 to 0.97, others 0.18 to 0.54)
+CLEAR = 40.0                    # this much worse on a sample: not tried again
 SPAN = 262                      # more than the longest token
 FULL = {LITERAL: 255, ZEROS: 127, ONES: 127}
 
@@ -299,6 +335,8 @@ class Unpacker:
         self.kinds = -np.log([0.45, 0.35, 0.08, 0.08, 0.03])
         usual = 1 / (np.arange(256) + 2.0)
         self.ends = 0.2
+        self.first = np.zeros((5, 256))
+        self.same = np.zeros((2, 3))    # see compare()
         self.set_counts(np.tile(usual / usual.sum(), (5, 1)))
 
     def set_counts(self, p):
@@ -314,16 +352,20 @@ class Unpacker:
     def learn(self, tokens):
         """Take over how often the undamaged part uses each token."""
         kinds, counts = np.full(5, 2.0), np.full((5, 256), 0.02)
+        first = np.zeros((5, 256))
         ends = total = 1
         x = 0
         for (at, kind, n), after in zip(tokens, tokens[1:] + [(0, LOST, 0)]):
             if kind == SHORT:
                 continue
+            begin = x == 0
             x = 0 if kind == LOST else \
                 x + n * (kind != REPEAT) * (1 + (kind == PATTERN))
             end = x == self.width or after[1] == SHORT
             if kind != LOST and self.sure[at:at + 2].min() == 1:
                 kinds[kind] += 1
+                if begin and kind != REPEAT:
+                    first[kind][n] += 1
                 if not end:
                     counts[kind][n] += 1
                 ends += end
@@ -331,7 +373,70 @@ class Unpacker:
             x *= not end
         self.kinds = -np.log(kinds / kinds.sum())
         self.ends = min(0.9, ends / total)
-        self.set_counts(counts / counts.sum(1, keepdims=True))
+        p = counts / counts.sum(1, keepdims=True)
+        self.set_counts(p)
+        # What do rows begin with? A usual beginning tells that a row is at
+        # its right place.
+        usual = p * (kinds / kinds.sum())[:, None] + 1e-6
+        self.first = START * np.log(
+            (first / usual / FEW + 1) / (first.sum() / FEW + 1))
+
+    def pixels(self, at, kind, n):
+        """The bytes that a token stands for."""
+        if kind == LITERAL:
+            return self.raw[at + 2:at + 2 + n]
+        if kind == PATTERN:
+            return np.tile(self.raw[at + 2:at + 4], n)
+        return np.full(n, 0 if kind == ZEROS else 255, np.uint8)
+
+    def compare(self, tokens):
+        """Learn how much a match with the rows above says: how often do pixels
+        match them, and how often do they match them at a wrong place?
+
+        A pixel matches if it is the same as in one of the two rows above. In
+        a pattern like a chessboard, only the second one fits: with the first
+        one alone, a place that is wrong by one pixel would look better."""
+        rows, row = [], []
+        for at, kind, n in tokens:
+            if kind == REPEAT:
+                continue
+            if kind == LOST:
+                rows.append(None)
+                row = []
+                continue
+            if kind == SHORT:
+                rows.append(row)
+                row = []
+                continue
+            row.append((kind, self.pixels(at, kind, n)))
+            if sum(len(p) for _, p in row) >= self.width:
+                rows.append(row)
+                row = []
+        hits, total = np.full((2, 2), 0.5), np.ones((2, 2))
+        for k, (a, b) in enumerate(zip(rows, rows[1:])):
+            if not a or not b:
+                continue
+            above = np.concatenate([p for _, p in a])
+            second = above
+            if k and rows[k - 1]:
+                second = np.concatenate([p for _, p in rows[k - 1]])
+            x = 0
+            for kind, p in b:
+                run = int(kind != LITERAL)
+                weight = min(1, RUN / len(p)) if run else 1
+                for wrong, shift in enumerate((0, 7, -7, 23, -23)):
+                    one, two = (np.roll(v, shift)[x:x + len(p)]
+                                for v in (above, second))
+                    if len(one) == len(two) == len(p):
+                        hits[int(wrong > 0), run] += \
+                            ((one == p) | (two == p)).sum() * weight
+                        total[int(wrong > 0), run] += len(p) * weight
+                x += len(p)
+        share = np.clip(hits / total, 0.01, 0.99)
+        # same[run][match]
+        self.same = TRUST * np.stack([
+            np.log((1 - share[0]) / (1 - share[1])),
+            np.log(share[0] / share[1]), np.zeros(2)], 1)
 
     def option(self, at, value):
         """Penalty for the control byte at `at` being `value` (or an array)."""
@@ -350,16 +455,25 @@ class Unpacker:
         back = np.zeros((SPAN, lost + 1), np.int64)     # position, slot, token
         group = {LITERAL: 1, ZEROS: 2, ONES: 3}
         kept = {}
+        up = np.zeros((SPAN, lost + 1), np.int64)   # start of the state's row
+        got = np.zeros((SPAN, lost + 1))    # reward for matches with that row
+        # the row above, found by the start of the row (modulo its length)
+        ring = 2 * w + 1024
+        above = np.full((ring, 2 * w + 256), 256, np.int16)
+        second = above.copy()       # the row above that one
+        steps = np.arange(w + 256)
         cost[0, 0] = best = 0.0
         numbers = np.arange(256)
         raw, sure = self.raw, self.sure
 
-        def store(price, r, x, code):
+        def store(price, r, x, code, start, gain):
             good = np.flatnonzero(price < cost[r, x])
             # several offers for one state: the cheapest has to win
             good = good[np.argsort(-price[good], kind="stable")]
             cost[r[good], x[good]] = price[good]
             back[r[good], x[good]] = here << 32 | code[good]
+            up[r[good], x[good]] = start[good]
+            got[r[good], x[good]] = gain[good]
 
         def offer(to, adv, price, kind, n):
             """Reach new states from all columns of the current position; the
@@ -377,8 +491,32 @@ class Unpacker:
                                  | (cols % w >= w - 2))
             if kind == REPEAT:
                 use = use[cols[use] == 0]
+            c = frm[use] + SPLIT * (held[use] == group.get(kind, 9))
+            least = price.min() if kind == REPEAT else \
+                (price - self.counts[kind][n]).min()
+            good = c + least <= best + BEAM
+            use, c = use[good], c[good, None] + price
+            if not len(use):
+                return
             x = cols[use, None] % w
-            c = (frm + SPLIT * (held == group.get(kind, 9)))[use, None] + price
+            if kind != REPEAT and self.same.any():
+                longest = int(n.max()) * (1 + (kind == PATTERN))
+                place = start[use, None] % ring, x + steps[:longest]
+                over, these = above[place], self.pixels(here, kind,
+                                                        int(n.max()))
+                match = (over == these) | (second[place] == these)
+                match = np.where(over > 255, 2, match)
+                gain = self.same[int(kind != LITERAL)][match]
+                if kind == LITERAL:
+                    gain = gain * sure[here + 2:here + 2 + longest]
+                gain = np.cumsum(gain, 1)[:, adv - 1]
+                if kind != LITERAL:
+                    gain = gain * np.minimum(1, RUN / adv)
+                before = got[here % SPAN][cols[use], None]
+                gain = np.maximum(before + gain, -CAP)
+                c = c - gain + before
+            else:
+                gain = np.zeros(c.shape)
             if kind != REPEAT:
                 c = c - self.counts[kind][n]
                 go = np.exp(-self.counts[kind][n]) * (1 - self.ends)
@@ -390,10 +528,13 @@ class Unpacker:
                         store(c[i, j] - np.log(
                             self.short * (q[i, j] + self.ends)),
                               to[j] % SPAN, np.zeros(len(i), int),
-                              cols[use[i]] << 12 | (kind + 8) << 8 | n[j])
+                              cols[use[i]] << 12 | (kind + 8) << 8 | n[j],
+                              start[use[i]], gain[i, j])
                     p = p * (1 - self.short) \
                         + q * self.short * (x + adv < w - 1)
                 c = c - np.log(p)
+            if kind != REPEAT and cols[use[0]] == 0:
+                c[0] = c[0] - self.first[kind][n]
             x = x + adv
             i, j = np.nonzero((c <= best + BEAM) & (x <= w))
             if not len(i):
@@ -404,7 +545,8 @@ class Unpacker:
                              x + w * group[kind], np.where(x == w, 0, x))
             else:
                 x[x == w] = 0
-            store(c, r, x, cols[use[i]] << 12 | kind << 8 | n[j])
+            store(c, r, x, cols[use[i]] << 12 | kind << 8 | n[j],
+                  start[use[i]], gain[i, j])
 
         for here in range(size):
             row = cost[here % SPAN]
@@ -414,15 +556,44 @@ class Unpacker:
             row[lost] = np.inf
             cols = np.flatnonzero(row <= best + BEAM)
             frm, held = row[cols], cols // w
+            start = up[here % SPAN][cols]
             kept[here] = cols, back[here % SPAN][cols], back[here % SPAN, lost]
             row[:] = np.inf
             after = (here + 1) % SPAN
+            if here and len(cols) and cols[0] == 0:
+                # a row ends here: put it together for comparisons
+                code, parts = int(back[here % SPAN, 0]), []
+                if code >> 8 & 7 == LOST:
+                    above[here % ring] = above[start[0] % ring]
+                    second[here % ring] = second[start[0] % ring]
+                else:
+                    while True:
+                        at, x = code >> 32, code >> 12 & 0xFFFFF
+                        if code >> 8 & 7 != REPEAT:
+                            parts.append(self.pixels(at, code >> 8 & 7,
+                                                     code & 255))
+                        if x == 0:
+                            break
+                        c, b, _ = kept[at]
+                        code = int(b[np.searchsorted(c, x)])
+                    if parts:
+                        parts = np.concatenate(parts[::-1])
+                        second[here % ring] = above[start[0] % ring]
+                        above[here % ring] = 256
+                        above[here % ring, :len(parts)] = parts
+                    else:       # only a repeat token so far
+                        above[here % ring] = above[start[0] % ring]
+                        second[here % ring] = second[start[0] % ring]
+                start[0] = here
+                got[here % SPAN, 0] = 0
             if stuck < np.inf:
+                up[after, lost] = up[here % SPAN, lost]
                 cost[after, lost] = stuck + 0.2
                 back[after, lost] = here << 32 | lost << 12 | LOST << 8
                 if stuck + 2 < min(cost[after, 0], best + BEAM):
                     cost[after, 0] = stuck + 2
                     back[after, 0] = here << 32 | lost << 12 | LOST << 8
+                    up[after, 0] = up[here % SPAN, lost]
             if not len(cols):
                 continue
             k = int(frm.argmin())
@@ -430,6 +601,7 @@ class Unpacker:
             if low + self.give_up < cost[after, lost]:
                 cost[after, lost] = low + self.give_up
                 back[after, lost] = here << 32 | int(cols[k]) << 12 | LOST << 8
+                up[after, lost] = start[k]
 
             first, certain = int(raw[here]), sure[here] == 1
             if here + 1 < size:
@@ -515,6 +687,10 @@ class Picture:
             self.palette = (SYSTEM + [(0, 0, 0)] * 240)[:first] + list(
                 zip(raw[0::3], raw[1::3], raw[2::3]))
             self.palette = (self.palette + [(0, 0, 0)] * 256)[:256]
+            self.certain = np.ones((256, 3))
+            part = sure[14:start][:3 * (256 - first)]
+            part = part[:len(part) // 3 * 3].reshape(-1, 3)
+            self.certain[first:first + len(part)] = part
         self.body, self.sure = d[start:], sure[start:]
 
         # width and height as read or as the pages say
@@ -557,8 +733,14 @@ class Picture:
             tries = [s.run() for s in samples]
             best = min(range(len(tries)), key=lambda i: tries[i][0])
             sample = samples[best]
+            if len(tries) > 1 and tries[1 - best][0] > tries[best][0] + CLEAR:
+                options = (options[best], 0.5)      # the other is hopeless
             sample.learn(tries[best][1])
-            sample.learn(sample.run()[1])
+            sample.compare(tries[best][1])
+            tokens = sample.run()[1]
+            sample.learn(tokens)
+            sample.compare(tokens)
+            unpacker.same, unpacker.first = sample.same, sample.first
             unpacker.kinds, unpacker.ends = sample.kinds, sample.ends
             unpacker.counts, unpacker.fits = sample.counts, sample.fits
         else:                   # nothing is damaged: every row can be read
@@ -762,6 +944,33 @@ class Picture:
         for y in range(1, self.height):
             hole = self.trust[y] == 0
             self.image[y][hole] = self.image[y - 1][hole]
+        if self.planes == 255 and self.certain.min() < 1:
+            self.guess_colours()
+
+    def guess_colours(self):
+        """In a photo, a pixel looks like its neighbours. So they tell what is
+        missing in the colour table, and which estimated value is wrong."""
+        image, table = self.image, np.array(self.palette, float)
+        pairs = [(image[:, 1:], image[:, :-1]), (image[1:], image[:-1])]
+        a = np.concatenate([p[i].ravel() for p in pairs for i in (0, 1)])
+        b = np.concatenate([p[i].ravel() for p in pairs for i in (1, 0)])
+        if (a != b).mean() < PHOTO:
+            return
+        a, b = a[a != b], b[a != b]
+        # Neighbours of the same colour, as in a plain area, say nothing.
+        useful = np.bincount(a, minlength=256) > \
+            np.bincount(image.ravel(), minlength=256)
+        for part in range(3):
+            sure = self.certain[:, part]
+            good = sure[b] > 0.95
+            count = np.bincount(a[good], minlength=256)
+            total = np.bincount(a[good], table[b[good], part], minlength=256)
+            guess = total / np.maximum(count, 1)
+            use = useful & (count > 0) & (
+                (sure == 0) | (sure <= 0.95)
+                & (abs(table[:, part] - guess) > 64))
+            table[use, part] = guess[use]
+        self.palette = [tuple(int(round(v)) for v in c) for c in table]
 
 
 def write_png(path, image, palette):
@@ -884,6 +1093,115 @@ def picture_sizes(records):
                         and o["sure"] > 0.6:
                     sizes.setdefault(o["number"], []).append((o["w"], o["h"]))
     return sizes
+
+
+# ------------------------------------------------------------------- music
+
+def byte_costs(data, sure):
+    """byte_cost() for all 256 values of every byte. A received byte can be
+    wrong as well."""
+    seen = np.frombuffer(bytes(data), np.uint8)[:, None]
+    flips = np.unpackbits((seen ^ np.arange(256, dtype=np.uint8))[..., None],
+                          axis=2).sum(2)
+    s = np.clip(sure, 0.01, 0.9995)[:, None]
+    cost = np.where(flips == 0, -np.log(s), np.where(
+        flips == 1, -np.log((1 - s) * 0.8 / 8), -np.log((1 - s) * 0.2 / 247)))
+    cost[np.asarray(sure) == 0] = 0
+    return cost
+
+
+def repair_music(record):
+    """(the CMF file, number of changed bytes) so that a player can read it.
+
+    A tune is a list of events: ticks to wait (one or two bytes), then a
+    status byte, which may be left out if it is the same as before, and one or
+    two data bytes below 0x80. Nothing marks the start of an event. After a
+    single wrong byte, a player takes notes for waiting times and falls silent
+    for minutes. This looks for the most likely bytes that form events all the
+    way to the end."""
+    data, sure = record.data, np.asarray(record.sure)
+    if len(data) < 60 or sure.min() == 1:
+        return data, 0
+    start = int.from_bytes(data[8:10], "little")
+    if not 40 <= start < len(data) - 8 or sure[8:10].min() == 0:
+        return data, 0
+    body = np.frombuffer(data[start:], np.uint8)
+    cost = byte_costs(body, sure[start:])
+    n = len(body)
+
+    # the status bytes that this tune uses; 0x80 to 0x8F may also be the
+    # first byte of a longer waiting time
+    count = np.bincount(body[sure[start:] == 1], minlength=256)
+    notes = count[0x90:0xA0].sum()
+    usual = [v for v in range(0x80, 0xF0) if count[v] > max(2, n / 4000)
+             and (v >= 0x90 or count[v] > notes / 4)]
+    if not usual:
+        return data, 0
+    size = len(usual)
+    pair = np.array([v >> 4 not in (0xC, 0xD) for v in usual] + [True])
+    status = cost[:, usual] + np.log(count[usual].max() / count[usual]) / 2
+    low = cost[:, :128]
+    tick = low + 0.02 * np.arange(128)          # mostly short waiting times
+    more = cost[:, 0x81:0x84] + [2.5, 7, 9]
+    ending = [cost[:, v] for v in (0xFF, 0x2F, 0x00)]
+
+    # State = what the next byte is (rows), and the last status (columns; the
+    # last column: none yet). WAIT: waiting time, LONG: its second byte,
+    # EVENT: status or first data byte, FIRST, SECOND: data bytes.
+    WAIT, LONG, EVENT, FIRST, SECOND = range(5)
+    best = np.full((5, size + 1), np.inf)
+    best[WAIT, size] = 0
+    before = np.zeros((n, 5, size + 1), np.int8)    # the state before
+    origin = np.zeros(n, np.int16)                  # the status before
+    final = np.full(4, np.inf)                      # FF, 2F, 00 read, over
+    over = n                                        # where the tune ends
+    results = []
+    for i in range(n):
+        new = np.full((5, size + 1), np.inf)
+        least = low[i].min()
+        a, b = best[WAIT] + tick[i].min(), best[LONG] + least
+        new[EVENT], before[i, EVENT] = np.minimum(a, b), np.where(
+            a <= b, WAIT, LONG)
+        new[LONG], before[i, LONG] = best[WAIT] + more[i].min(), WAIT
+        origin[i] = best[EVENT].argmin()
+        new[FIRST, :size] = best[EVENT, origin[i]] + status[i]
+        before[i, FIRST] = EVENT
+        again = best[EVENT] + 0.5
+        again[size] = np.inf                    # no status to repeat
+        a = np.minimum(best[FIRST], again) + least
+        come = np.where(best[FIRST] <= again, FIRST, EVENT)
+        new[SECOND], before[i, SECOND] = np.where(pair, a, np.inf), come
+        b = best[SECOND] + least
+        new[WAIT] = np.where(pair, b, a)
+        before[i, WAIT] = np.where(pair, SECOND, come)
+        # the end: FF 2F 00
+        ends = np.array([best[EVENT].min(), final[0], final[1]]) \
+            + [e[i] for e in ending]
+        final[:3] = ends
+        results.append((ends[2] + 3 * (n - 1 - i), i))
+        best = new
+    total, over = min(results)
+    fixed = bytearray(data)
+    if total < best[WAIT].min() + 10:
+        fixed[start + over - 2:start + over + 1] = b"\xff\x2f\x00"
+        i, state, column = over - 3, EVENT, int(origin[over - 2])
+    else:
+        i, state, column = n - 1, WAIT, int(best[WAIT].argmin())
+    while i >= 0:
+        came = int(before[i, state, column])
+        if state == EVENT:
+            v = tick[i].argmin() if came == WAIT else low[i].argmin()
+        elif state == LONG:
+            v = 0x81 + more[i].argmin()
+        elif state == FIRST:
+            v = usual[column]
+            column = int(origin[i])
+        else:
+            v = low[i].argmin()
+        fixed[start + i] = v
+        i, state = i - 1, came
+    changed = sum(a != b for a, b in zip(fixed, data))
+    return bytes(fixed), changed
 
 
 # ----------------------------------------------------------- texts and sound
@@ -1339,6 +1657,13 @@ def extract(path, outdir, index_path=None, jobs=None, words="old"):
             write_text(target, r)
         elif r.kind == "sound":
             write_sound(target, r)
+        elif r.kind == "music":
+            tune, changed = repair_music(r)
+            with open(target, "wb") as f:
+                f.write(tune)
+            if changed:
+                print(f"  {r.file}: {changed} damaged bytes changed so that "
+                      "it can be played")
         else:
             with open(target, "wb") as f:
                 f.write(r.data)
