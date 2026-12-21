@@ -237,8 +237,7 @@ The defaults fit an 854x474 capture whose data sits in rows 0 and 2.
 
 Many deinterlacers do not drop the second field but blend it weakly into the
 rows around the data lines. A small neural network can still read most of its
-bits. Received bytes are never changed. Each estimated byte gets a label in
-`<file>.estimated.txt`:
+bits. Each estimated byte gets a label in `<file>.estimated.txt`:
 
 | Label | Meaning |
 |---|---|
@@ -252,6 +251,14 @@ each other out, so a match alone proves little.
 
 This helps with pictures, text and sound, where single wrong bytes do little
 harm. Compressed files and programs will usually stay broken.
+
+Received bytes are not changed, with one exception. In a blurred recording, for
+example one with a low resolution, neighbouring bits run into each other, and
+some bytes of the clear lines are misread as well. `recover.py --estimate` then
+reads these lines again with a filter that also looks at the neighbouring bits
+and picture rows. Bytes that are still less than 97 % certain count as
+estimated. The filter is only used if it makes the two copies of the blocks
+agree better.
 
 A model only fits recordings that were converted in a similar way to the ones
 it learned from. `recover.py` tests this with bytes it knows from the second
@@ -340,6 +347,10 @@ How damage shows in the result:
   about half of the damaged words (826 of 1,756) and spoiled one correct word
   for every 24 it repaired. The `.VDB` itself is not changed.
 - Pixels that were never received are copied from the row above.
+- If the size of a picture was not received, the tool tries the sizes of the
+  other pictures in the file as well.
+- Records whose header is unreadable are left out. The tool prints how many
+  bytes this affects.
 - Grey areas on a page stand for texts or pictures that are missing. Small grey
   squares are symbols that were part of the original viewer program.
 - Records that were replaced by a newer version but are still in the file are
@@ -392,6 +403,42 @@ are packed more tightly.
 Guaranteed complete files still need a capture with **both fields intact**, i.e.
 interlaced and at the original 25 fps.
 
+## Worked example: a recording from 1994
+
+A 640x480 h264 MP4 (45 minutes, 25 fps) of the WDR Computerclub broadcast of
+October 1994 was deinterlaced like the recording above, but scaled differently.
+`tune.py` finds two data lines in rows 0 and 2 and a faint second field, which
+the included model reads:
+
+```sh
+python recover.py WDR_10_94.mp4 --lines 0,2 --bit-width 5.964 --phase 28.2 --estimate -o out
+python extract_vdb.py out/WDRCC-10.VDB
+```
+
+In 1994 the data channel had the address 05 instead of 86; `recover.py` finds it
+by itself. The transmission is named `WDRCC-10`, the database is dated
+19 October 1994:
+
+| File | Size | Received | Estimated | Still missing |
+|---|---|---|---|---|
+| `WDRCC-10.VDB` | 925,056 bytes | 75.5 % | 21.3 % | 3.2 % |
+| index (name not received, written as `____________`) | 765 bytes | 25.4 % | 10.6 % | 64.1 % |
+| `WDRCC-10.EXE` (written as `WDRCC-10.E__`) | 165,843 bytes | 76.9 % | 18.5 % | 4.5 % |
+
+This recording is worse than the one from March 1995: it has a lower
+resolution, so neighbouring bits run into each other. Of the bytes received
+twice, 1.55 % differ in one bit (0.17 % in March). `recover.py` therefore reads
+the clear lines again with a filter, which lowers this to 0.34 %.
+
+From this `.VDB`, `extract_vdb.py` restores 52 pages, 68 texts, 19 pictures, the
+opening voice clip and a piece of music. About 3 % of the characters in the
+texts are missing. Do not expect clean pictures: most are easy to recognize and
+the text in them is mostly readable, but in the large screenshots many rows are
+shifted sideways, and one drawing is largely destroyed. Four places with 65,280
+bytes in total are left out, because the headers of their records are
+unreadable. The largest one is probably a photo. The index is too damaged to be
+used, but it is not needed.
+
 ## Worked example: a recording with blended lines
 
 A 642x480 h264 MP4 (45 minutes, 25 fps) of the WDR Computerclub broadcast of
@@ -440,9 +487,10 @@ probably keep it from unpacking.
   is missing. Some bytes are then written 32 or 40 positions too early, although
   they count as received. In one picture that was sent in two versions, this
   affected about 1 % of the bytes.
-- `extract_vdb.py` has been tested with one real database (1995). Programme
-  entries, monochrome pictures on pages and older picture formats are only
-  supported as far as the format description goes.
+- `extract_vdb.py` has been tested with three real databases (October 1994,
+  March and June 1995). Programme entries, monochrome pictures on pages and
+  older picture formats are only supported as far as the format description
+  goes.
 - `main.py` has only been tested with synthetic signals so far, because no
   complete real recording was available. `selftest.py` covers `tune.py` only
   for recordings with blended lines.

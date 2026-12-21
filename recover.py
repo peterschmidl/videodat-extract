@@ -30,7 +30,9 @@ files, where gaps are interpolated to make them listenable.
 
 With --estimate, gaps are filled from the faint remains of the second field
 (see estimate.py). Every byte filled in that way is listed in
-<name>.estimated.txt.
+<name>.estimated.txt. If many bytes of the clear lines are misread as well,
+these lines are read again with a filter; uncertain bytes then count as
+estimated.
 
 Some captures still hold both fields, but blended together because the picture
 was scaled to 480 rows. With --estimate and a model made for them, all four data
@@ -164,16 +166,20 @@ def detect_adr(frames):
 
 # ------------------------------------------------- distances between headers
 
-def build_distances(max_blocks=12):
-    """distance -> [(cost, n256, n128, n8, n32, stuffed bytes), ...]."""
+def build_distances(max_blocks=12, headers=1, header_cost=9):
+    """distance -> [(cost, n256, n128, n8, n32, stuffed bytes), ...].
+
+    32-byte blocks are file headers, and the transmission header: a gap may
+    hide up to `headers` of them, each at `header_cost`."""
     table = collections.defaultdict(list)
     for a in range(max_blocks):
         for b in range(3):
             for c in range(3):
-                for d in range(2):      # 32-byte blocks only start files
+                for d in range(headers + 1):
                     for e in range(3):
                         table[a * 263 + b * 135 + c * 15 + d * 39 + e].append(
-                            (b + 2 * c + 9 * d + 4 * e, a, b, c, d, e))
+                            (b + 2 * c + header_cost * d + 4 * e, a, b, c, d,
+                             e))
     return table
 
 
@@ -208,19 +214,36 @@ class Timeline:
                         lbn = None
                     self.anchors.append((f, i, a[i + 2], a[i + 3], lbn))
         self.dist = build_distances()
+        # A transmission begins 0 0 1 2 1 2: the transmission header (block 0)
+        # and the first file header (block 1) are 32-byte blocks, both sent
+        # twice, so up to three of them can hide between two visible headers.
+        self.dist_start = build_distances(headers=3, header_cost=1)
+        self.start = set()      # anchors in the first blocks of a transmission
+        begin = None
+        for k, x in enumerate(self.anchors):
+            if x[2] == DATA_ADR and x[4] is not None:
+                if x[4] == 0 and x[3] & 15 == 5:
+                    begin = x[0]
+                elif x[4] >= 3:
+                    begin = None
+            if begin is not None and x[0] - begin < 60:
+                self.start.add(k)
         self.steps = lbn_steps()
         self.base = list(range(self.n))
 
-    def slack(self, x, y):
-        """Frames missing between two headers, and what lies between them."""
+    def slack(self, x, y, start=False):
+        """Frames missing between two headers, and what lies between them.
+
+        start: the gap lies in the first blocks of a transmission."""
         d = ((self.base[y[0]] - self.base[x[0]]) * FRAME_BYTES
              + y[1] - x[1] - wire_len(x[3]))
         steps = None
         if x[2] == y[2] == DATA_ADR and None not in (x[4], y[4]):
             steps = self.steps.get((x[4], y[4]), ())
+        table = self.dist_start if start else self.dist
         best = None
         for s in range(-5, 8):
-            for hit in self.dist.get(d + s * FRAME_BYTES, ()):
+            for hit in table.get(d + s * FRAME_BYTES, ()):
                 cost = hit[0] + 5 * abs(s)
                 if steps is not None and not any(
                         hit[1] + hit[4] + 1 <= n <= hit[1] + hit[4] + hit[3] + 1
@@ -286,8 +309,8 @@ class Assembler:
         self.slot = [None if tl.repeat[f] else tl.base[f] for f in range(tl.n)]
         self.gaps = []
         shift, done = 0, 0
-        for x, y in zip(tl.anchors, tl.anchors[1:]):
-            gap = tl.slack(x, y)
+        for k, (x, y) in enumerate(zip(tl.anchors, tl.anchors[1:])):
+            gap = tl.slack(x, y, k in tl.start)
             self.gaps.append(gap)
             s = gap[1] if gap else 0
             q = y[0]
@@ -379,7 +402,10 @@ class Assembler:
                             score += 1 if v == want else -3
                     v = self.byte(p + 3)
                     if v is not None:
-                        ok = v & 15 == code and v >> 7 == adr >> 7
+                        # data blocks have the top bit set, whatever
+                        # the address of their channel
+                        ok = v & 15 == code and \
+                            v >> 7 == (adr == DATA_ADR)
                         score += 1 if ok else -3
                     p += (1 << code) + 7
                 if best is None or score > best[0]:
@@ -551,11 +577,35 @@ def known_bytes(copies):
             if len(votes[number].get(i, ())) == 1}
 
 
-def estimate_gaps(field, tl, asm, copies):
+def misread(copies):
+    """Share of the bytes received twice whose copies differ in one bit."""
+    seen, both, one = {}, 0, 0
+    for number, _, body, _ in copies:
+        for i, v in enumerate(body):
+            if v is None:
+                continue
+            other = seen.setdefault((number, i), v)
+            both += 1
+            one += bin(v ^ other).count("1") == 1
+    return one / max(1, both - len(seen))
+
+
+def clear_evidence(logits, asm, copies, evidence):
+    """Add what is known about the uncertain bytes of the clear lines."""
+    import estimate
+    evidence = estimate.collect(logits, asm.at, copies, 0, evidence)
+    # copies that differ a lot are not misread, one is in the wrong place
+    for number, votes in merge(copies).votes.items():
+        for i, c in votes.items():
+            if len(c) > 1 and bin(min(c) ^ max(c)).count("1") > 1:
+                evidence[number].pop(i, None)
+    return evidence
+
+
+def estimate_gaps(field, frames, asm, copies):
     """Read the faint second field: {block: {index: log odds of the bits}}."""
     import estimate
-    slots = [None if None in tl.frames[f] else t
-             for f, t in enumerate(asm.slot)]
+    slots = [None if None in frames[f] else t for f, t in enumerate(asm.slot)]
     logits = field.logits()
     where, fit, known = estimate.place(logits, slots, known_bytes(copies))
     if known < 1000 or fit < estimate.MIN_FIT:
@@ -773,6 +823,8 @@ def write_outputs(blocks, outdir, rate):
         while n <= last and (size is None or len(data) < size):
             b = blocks.get(n)
             if b and len(b[1]) < 255:
+                if size is None and b[0] == 2:
+                    break       # the header of the next file
                 # end-of-file is always followed by another control block; a
                 # lone short block inside a file is a misread header
                 after = blocks.get(n + 1)
@@ -795,10 +847,10 @@ def write_outputs(blocks, outdir, rate):
               f"dated {dos_time(p[8:12])}")
         # WDR .VDB container: 12-byte record header (length first), then a VOC
         # file whose samples start 42 bytes in. Preview the first record only.
-        magic = list(zip(data[12:31], b"Creative Voice File"))
+        magic = [v == m for v, m in zip(data[12:31], b"Creative Voice File")
+                 if v is not None]
         if len(data) > 1000 and None not in data[:4] and \
-                all(v in (None, m) for v, m in magic) and \
-                any(v is not None for v, _ in magic):
+                magic.count(False) <= 2 and magic.count(True) > len(magic) / 2:
             end = 12 + int.from_bytes(bytes(data[:4]), "little") - 1
             write_preview(path + "_preview.wav", data[54:end], rate,
                           notes[54:end])
@@ -847,7 +899,7 @@ def main(argv=None):
     mixes = [parse_mix(v) for v in args.lines.split(",")]
     if len(mixes) != 2 or not all(mixes):
         ap.error("--lines needs exactly two lines")
-    field = None
+    field = clear = None
     if args.estimate:
         try:
             import estimate
@@ -863,8 +915,16 @@ def main(argv=None):
             ap.error("--first-row is outside of the picture")
     if field and field.model.full:
         return recover_all_lines(args, field, dims[0])
+    if field:
+        clear = estimate.ClearField(dims[0], args.phase, args.bit_width,
+                                    args.first_row)
+
+    def tap(buf):
+        field.push(buf)
+        clear.push(buf)
+
     frames = list(read_lines(args.input, dims[0], mixes, args.phase,
-                             args.bit_width, field.push if field else None,
+                             args.bit_width, tap if field else None,
                              field.rows if field else 0))
     os.makedirs(args.outdir, exist_ok=True)
 
@@ -874,16 +934,42 @@ def main(argv=None):
     global DATA_ADR
     DATA_ADR = args.adr if args.adr is not None else detect_adr(frames)
     print(f"data channel : address {DATA_ADR:02X}")
-    tl = Timeline(frames)
-    fit = tl.fit_periodic_drops(probe_fps(args.input))
+    fps = probe_fps(args.input)
+
+    def place(frames):
+        tl, stats = Timeline(frames), collections.Counter()
+        fit = tl.fit_periodic_drops(fps)
+        asm = Assembler(tl, stats)
+        return tl, fit, stats, asm, asm.run()
+
+    tl, fit, stats, asm, found = place(frames)
+    logits = None
+    if clear:
+        # Read the clear lines again with a filter. The copies of the blocks
+        # tell whether that is better than the plain reading.
+        logits = clear.read(frames)
+        before = misread(asm.bodies(found))
+        tl.frames = clear.lines(logits)
+        after = misread(asm.bodies(found))
+        if after < 0.9 * before:
+            frames = tl.frames
+            tl, fit, stats, asm, found = place(frames)
+            tl.frames = clear.lines(logits, estimate.RECEIVED)
+            some = sum(v is not None for f in frames for v in f)
+            sure = sum(v is not None for f in tl.frames for v in f)
+            print(f"clear lines  : filtered, {100 * (1 - sure / some):.1f}% "
+                  "of the bytes are uncertain; copies that differ in one bit: "
+                  f"{100 * before:.2f}% before, "
+                  f"{100 * misread(asm.bodies(found)):.2f}% now")
+        else:
+            tl.frames, logits = frames, None
     if fit:
         print(f"frame drops  : one every {fit[0]:.3f} frames "
               f"({fit[2]} of {fit[3]} observed drops fit)")
-    stats = collections.Counter()
-    asm = Assembler(tl, stats)
-    copies = list(asm.bodies(asm.run()))
-    evidence = estimate_gaps(field, tl, asm, copies) \
-        if field else None
+    copies = list(asm.bodies(found))
+    evidence = estimate_gaps(field, frames, asm, copies) if field else None
+    if logits is not None:
+        evidence = clear_evidence(logits, asm, copies, evidence)
     blocks = finish(merge(copies), stats, evidence)
     report(tl, blocks, stats)
     write_outputs(blocks, args.outdir, args.rate)

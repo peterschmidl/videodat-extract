@@ -73,10 +73,10 @@ def make_block(adr, sys_, lbn, key, payload):
     return bytes([0x56, 0xAE, adr, sys_, lbn, key]) + bytes(pl) + bytes([csl, csh])
 
 
-def wdr_stream(content):
+def wdr_stream(content, adr=0x86):
     """The byte stream of a WDR transmission with one file."""
     def block(number, key, payload, code=8):
-        head = bytes([0x86, 0x80 | ((number + 1) // 4 % 8) << 4 | code,
+        head = bytes([adr, 0x80 | ((number + 1) // 4 % 8) << 4 | code,
                       number & 255, key])
         body = head + payload.ljust((1 << code) - 1, b"\0")
         body += (sum(body) & 0xFFFF).to_bytes(2, "little")
@@ -203,6 +203,74 @@ def test_recover():
     print(f"gaps {len(gaps)}, estimated {len(notes)}, of these correct {right}")
     assert len(notes) > 0.5 * len(gaps) and right > 0.6 * len(notes)
     print("SELFTEST PASSED: recover.py with and without --estimate")
+
+
+def test_start():
+    """A transmission whose first headers fall into the missing field, on a
+    data channel with an address below 0x80, as in October 1994."""
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("recover.py start test skipped: ffmpeg not found")
+        return
+    content = random.Random(3).randbytes(255 * 30)
+    tmp = tempfile.mkdtemp(prefix="vdat_")
+    video = os.path.join(tmp, "clip.mkv")
+    # Without a lead-in, only the first copy of block 0 and then block 3 show
+    # their headers. The second copy of block 0 and both copies of the file
+    # header (block 1), all of them short, are hidden in between.
+    deinterlaced_video(wdr_stream(content, adr=0x05), video)
+    outdir = os.path.join(tmp, "out")
+    subprocess.run([sys.executable, "recover.py", video, "-o", outdir],
+                   check=True)
+    path = os.path.join(outdir, "TEST.BIN")
+    assert os.path.exists(path), "the file header was lost"
+    got, gaps = open(path, "rb").read(), read_list(path + ".missing.txt")
+    assert len(got) == len(content), f"{len(got)} bytes"
+    assert all(got[i] == v for i, v in enumerate(content) if i not in gaps)
+    print("SELFTEST PASSED: recover.py at the start of a transmission")
+
+
+def test_clear_lines():
+    """The filter for blurred recordings, on lines with known bytes."""
+    try:
+        import numpy as np
+    except ImportError:
+        print("test of the clear lines skipped: numpy not found")
+        return
+    import estimate
+    rnd = random.Random(4)
+    truth = [list(rnd.randbytes(20)) for _ in range(1500)]
+    width, bit_width, phase = 640, 5.964, 28.2
+    cell = ((np.arange(width) - phase) / bit_width + 0.5).astype(int)
+    cell[(cell < 0) | (cell > 99)] = 100
+    grain, kernel = np.random.default_rng(4), np.ones(9) / 9
+    clear, plain = estimate.ClearField(width, phase, bit_width), []
+    x = np.round(phase + np.arange(100) * bit_width).astype(int)
+    for frame in truth:
+        # white is 1, with start and stop bits as in read_lines()
+        lines = [np.array([v for b in frame[k:k + 10] for v in
+                           [1] + [1 - (b >> i & 1) for i in range(8)] + [0]]
+                          + [0], float) for k in (0, 10)]
+        a, b = (np.convolve(v[cell], kernel, "same") for v in lines)
+        rows = np.stack([a, (a + b) / 2, b, b / 4]) * 180 + 20
+        rows += grain.normal(0, 17, rows.shape)
+        rows = rows.clip(0, 255).astype(np.uint8)
+        clear.push(rows.tobytes())
+        line = rows[::2][:, x] >= 110
+        plain.append([int(sum((not v[b + 1 + i]) << i for i in range(8)))
+                      for v in line for b in range(0, 100, 10)])
+    logits = clear.read(plain)
+
+    def wrong(lines):
+        pairs = [(v, w) for a, b in zip(lines, truth) for v, w in zip(a, b)
+                 if v is not None]
+        return sum(v != w for v, w in pairs) / len(pairs), len(pairs) / 30000
+
+    before, better = wrong(plain)[0], wrong(clear.lines(logits))[0]
+    rest, kept = wrong(clear.lines(logits, estimate.RECEIVED))
+    print(f"clear lines: {before:.2%} of the bytes wrong, filtered "
+          f"{better:.2%}, without the {1 - kept:.1%} uncertain ones {rest:.2%}")
+    assert better < 0.6 * before and rest < 0.5 * better and kept > 0.8
+    print("SELFTEST PASSED: estimate.py with blurred lines")
 
 
 def test_blended():
@@ -467,6 +535,79 @@ def test_row_lengths():
     print("SELFTEST PASSED: extract_vdb.py with different row lengths")
 
 
+def test_picture_version():
+    """A damaged version number must not select the wrong format."""
+    try:
+        import numpy as np
+    except ImportError:
+        print("test of picture versions skipped: numpy not found")
+        return
+    import extract_vdb
+
+    class Damaged:
+        pass
+
+    rnd = random.Random(6)
+    photo = [[100 + (x + y) // 3 + rnd.randrange(9) for x in range(200)]
+             for y in range(60)]
+    new = pack_picture(photo, 255, bytes(720))
+    old = bytearray(new[:734])          # the same picture as version 0
+    old[4] = 0
+    for v in (v for row in photo for v in row):
+        old += bytes([0xC1, v]) if v >= 0xC0 else bytes([v])
+    for data, version in (new, 1), (old, 0):
+        data, sure = bytearray(data), np.ones(len(data))
+        for at in range(760, len(data) - 8, 60):
+            data[at:at + 3], sure[at:at + 3] = bytes(3), 0
+        data[4], sure[4] = 0, 0.8       # estimated as 0 in both cases
+        record = Damaged()
+        record.data, record.sure = bytes(data), sure
+        picture = extract_vdb.Picture(record)
+        assert picture.version == version, picture.version
+    print("SELFTEST PASSED: extract_vdb.py with a damaged version number")
+
+
+def test_damaged_headers():
+    """Wrong bits in record headers, a lost width and the standard colours."""
+    try:
+        import numpy as np
+    except ImportError:
+        print("test of damaged headers skipped: numpy not found")
+        return
+    import extract_vdb
+
+    rnd = random.Random(7)
+    photos = [[[16 + (x + (n + 2) * y + rnd.randrange(9)) % 230
+                for x in range(200)] for y in range(60)] for n in range(4)]
+    data, offsets = b"", []
+    for n, photo in enumerate(photos):
+        content = pack_picture(photo, 255, bytes(720))
+        offsets.append(len(data))
+        data += struct.pack("<IHHI", len(content), 0, n + 1, 0) + content
+        data += bytes(-len(data) % 16)
+    data, sure = bytearray(data), np.ones(len(data))
+    for at in offsets[1:3]:             # one estimated bit is wrong
+        data[at + 3], data[at + 9] = 0x80, 0x80
+        sure[at:at + 12] = 0.93
+    at = offsets[3] + 12
+    data[at + 6:at + 9], sure[at + 6:at + 9] = bytes(3), 0
+
+    class Damaged:
+        def part(self, start, end):
+            return bytes(self.data[start:end]), self.sure[start:end]
+
+    src = Damaged()
+    src.data, src.sure = bytes(data), sure
+    records = extract_vdb.find_records(src, {})
+    assert [r.offset for r in records] == offsets
+    assert all(r.kind == "picture" for r in records)
+    picture = extract_vdb.Picture(records[3], (), [(200, 60)] * 3)
+    assert (picture.width, picture.height) == (200, 60)
+    assert (picture.image == np.array(photos[3])).mean() > 0.9
+    assert picture.palette[7:9] == [(128,) * 3, (204,) * 3]
+    print("SELFTEST PASSED: extract_vdb.py with damaged headers")
+
+
 def test_spelling():
     """Wrong bits of estimated letters are corrected; what was received, names,
     abbreviations, numbers and unclear cases stay."""
@@ -574,7 +715,11 @@ def test_database():
 if __name__ == "__main__":
     main()
     test_recover()
+    test_start()
+    test_clear_lines()
     test_blended()
     test_row_lengths()
+    test_picture_version()
+    test_damaged_headers()
     test_spelling()
     test_database()

@@ -41,6 +41,7 @@ MIN_BYTE = 0.5                  # less certain bytes stay missing
 MIN_CONTROL = 0.95              # same for the bytes that steer the decoder
 MIN_PROOF = 0.99                # certainty needed to trust a checksum match
 CLEAR = 0.999                   # a byte read this well counts as received
+RECEIVED = 0.97                 # same for ClearField, on its own scale
 
 
 def sample_grid(phase, bit_width):
@@ -163,6 +164,70 @@ class FaintField:
                           np.float32)
 
 
+class ClearField:
+    """A second look at the two clear lines of each frame.
+
+    At a low resolution or bit rate, neighbouring bits run into each other and
+    some are misread. A linear filter over the bits and picture rows around
+    each bit corrects many of them, and its output tells how certain a bit is.
+    It is fitted to the recording itself: nearly all bits are read correctly
+    anyway, so they can serve as the example."""
+
+    LINES = 4                   # picture rows it looks at
+    STEPS = np.arange(-4, 5) / 2        # samples around a bit, in bits
+    PART = 4000                 # frames that share a filter
+    # Log odds per unit of output. Measured with bytes that were received
+    # twice: at 0.1, 26 % of the bits are wrong, at 0.3 about 3 %.
+    SCALE, LIMIT = 12.0, 7.0
+
+    def __init__(self, width, phase, bit_width, first=0):
+        self.width, self.first, self.rows = width, first, []
+        bits = np.array([10 * b + 1 + k for b in range(10) for k in range(8)])
+        x = phase + (bits[:, None] + self.STEPS) * bit_width
+        self.x = np.clip(x, 0, width - 1.01)
+
+    def push(self, buf):
+        self.rows.append(np.frombuffer(buf, np.uint8, self.LINES * self.width,
+                                       self.first * self.width).copy())
+
+    def read(self, frames):
+        """Log odds for 'bit is 1': [frames, 20 bytes, 8 bits]. frames: the
+        lines as recover.read_lines() read them; unreadable ones stay 0."""
+        seen = np.array([[-1 if v is None else v for v in f] for f in frames])
+        ones = (np.maximum(seen, 0)[..., None] >> np.arange(8) & 1) * 2.0 - 1
+        out = (ones * self.LIMIT * (seen >= 0)[..., None]).astype(np.float32)
+        k = self.x.astype(int)
+        q = (self.x - k).astype(np.float32)
+        for a in range(0, len(frames), self.PART):
+            v = np.stack(self.rows[a:a + self.PART]).reshape(
+                -1, self.LINES, self.width)
+            v = v[:, :, k] * (1 - q) + v[:, :, k + 1] * q
+            v = (v - v.mean((2, 3), keepdims=True)) / 50
+            v = v.transpose(0, 2, 1, 3).reshape(len(v), 80, -1)
+            v = np.concatenate([v, np.ones_like(v[..., :1])], 2)
+            for line in (0, 10):
+                good = np.flatnonzero(seen[a:a + self.PART, line] >= 0)
+                if len(good) < 200:
+                    continue
+                x = v[good].reshape(-1, v.shape[2])
+                y = ones[a + good, line:line + 10].reshape(-1)
+                fit = np.linalg.solve(x.T @ x + 10 * np.eye(x.shape[1]),
+                                      x.T @ y)
+                out[a + good, line:line + 10] = np.clip(
+                    (x @ fit).reshape(-1, 10, 8) * self.SCALE,
+                    -self.LIMIT, self.LIMIT)
+        return out
+
+    @staticmethod
+    def lines(logits, least=0.0):
+        """The bytes in the form of recover.read_lines(), None where a line is
+        unreadable or a byte less certain than `least`."""
+        best, sure = values(logits)
+        sure[~logits.any(2)] = -1
+        return [[v if ok else None for v, ok in zip(a, b)]
+                for a, b in zip(best.tolist(), (sure >= least).tolist())]
+
+
 def values(logits):
     """(most likely byte, its certainty) for log odds [..., 8]."""
     best = ((logits > 0) << np.arange(8)).sum(-1)
@@ -233,15 +298,18 @@ def place(logits, slots, truth):
     return where, right / max(1, total), total
 
 
-def collect(logits, where, copies):
-    """Add up the evidence of all copies: {block: {index: 8 log odds}}."""
-    out = {}
-    first = FRAME_BYTES - logits.shape[1]
+def collect(logits, where, copies, first=None, out=None):
+    """Add up the evidence of all copies: {block: {index: 8 log odds}}.
+
+    first: position of the bytes of `logits` in the frame (default: they are
+    the last ones), out: evidence to add to."""
+    out = {} if out is None else out
+    first = FRAME_BYTES - logits.shape[1] if first is None else first
     for number, _, _, positions in copies:
         block = out.setdefault(number, {})
         for i, pos in enumerate(positions):
             t, k = divmod(pos, FRAME_BYTES)
-            if k >= first and t in where:
+            if 0 <= k - first < logits.shape[1] and t in where:
                 v = logits[where[t], k - first].astype(float)
                 block[i] = block[i] + v if i in block else v
     return out

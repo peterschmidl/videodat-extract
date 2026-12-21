@@ -53,6 +53,12 @@ EGA = [(0, 0, 0), (0, 0, 170), (0, 170, 0), (0, 170, 170), (170, 0, 0),
        (170, 0, 170), (170, 85, 0), (170, 170, 170), (85, 85, 85),
        (85, 85, 255), (85, 255, 85), (85, 255, 255), (255, 85, 85),
        (255, 85, 255), (255, 255, 85), (255, 255, 255)]
+# The colour table of a picture starts at number 16. The numbers below are the
+# usual colours of OS/2 and Windows, which are ordered differently from EGA.
+SYSTEM = [(0, 0, 0), (0, 0, 128), (0, 128, 0), (0, 128, 128), (128, 0, 0),
+          (128, 0, 128), (128, 128, 0), (128, 128, 128), (204, 204, 204),
+          (0, 0, 255), (0, 255, 0), (0, 255, 255), (255, 0, 0),
+          (255, 0, 255), (255, 255, 0), (255, 255, 255)]
 # colour numbers of page objects (GEM) -> EGA
 GEM = [15, 0, 4, 2, 1, 3, 6, 11, 7, 8, 12, 10, 9, 5, 14, 13]
 
@@ -91,7 +97,11 @@ def byte_cost(sure, seen, value):
         return 0.0
     if seen == value:
         return -np.log(sure)
-    return 9.0 if sure == 1 else -np.log((1 - sure) / 255)
+    if sure == 1:
+        return 9.0
+    # a wrong estimate is mostly wrong in a single one of the eight bits
+    one = bin(seen ^ value).count("1") == 1
+    return -np.log((1 - sure) * (0.8 / 8 if one else 0.2 / 247))
 
 
 # ----------------------------------------------------------------- records
@@ -107,10 +117,13 @@ class Record:
 
     def find_kind(self):
         def starts(text):
+            # a received byte can be wrong as well: a long identifier may
+            # have one wrong byte in eight
             pairs = [(a == b, s) for a, b, s in
                      zip(self.data, text, self.sure) if s > 0]
+            wrong = sum(not hit and s >= 1 for hit, s in pairs)
             return len(self.data) >= len(text) and len(pairs) > 1 and \
-                all(hit or s < 1 for hit, s in pairs) and \
+                wrong <= len(text) // 8 and \
                 sum(hit for hit, _ in pairs) > len(pairs) / 2
         for magic, kind in ((b"VDPC", "picture"), (b"CTMF", "music"),
                             (b"Creative Voice File", "sound")):
@@ -169,6 +182,12 @@ def find_records(src, index):
         return sum(byte_cost(sure[at + i], data[at + i], v)
                    for i, v in enumerate(want))
 
+    def agrees(at, want):
+        """An identifier or the number of a type speaks for a record, zeros
+        do not: there are too many of them everywhere."""
+        return 3 * sum(sure[at + i] for i, v in enumerate(want[:4])
+                       if v and at + i < end and data[at + i] == v)
+
     chain = {end: (0.0, None, 0, 0, 0)}
     starts, totals = [end], [0.0]
     for o in range((end - 13) // 16 * 16, -1, -16):
@@ -176,7 +195,7 @@ def find_records(src, index):
                 and o not in index:
             continue
         cost = differs(o + 4, b"\0\0") + differs(o + 8, b"\0\0")
-        cost -= (sure[o + 4:o + 12] == 1).sum() / 2
+        cost -= sure[o + 4:o + 12].sum() / 2
         if not sure[o + 4:o + 12].any():
             cost += 6               # nothing speaks for a record here
         best = 99.0, 0
@@ -185,11 +204,13 @@ def find_records(src, index):
             known = MAGIC.get(name, [b""])
             if name == "program" or name == "list" and data[o + 6] != 1:
                 known = []
-            content = min([10.0] + [differs(o + 12, m) for m in known])
+            content = min([10.0] + [differs(o + 12, m) - agrees(o + 12, m)
+                                    for m in known])
             for extra in 0, DELETED:
                 flags = (kind | extra) << 20
-                best = min(best, (content + differs(
-                    o + 10, (flags >> 16).to_bytes(2, "little")), flags))
+                want = (flags >> 16).to_bytes(2, "little")
+                best = min(best, (content + differs(o + 10, want)
+                                  - agrees(o + 10, want), flags))
         cost, flags = cost + best[0], best[1]
         number = int.from_bytes(data[o + 6:o + 8], "little")
         if o in index:
@@ -198,7 +219,9 @@ def find_records(src, index):
         if cost > 15:
             continue
 
-        # the record ends in front of one of the known starts ...
+        # The record ends in front of one of the known starts, after up to 15
+        # bytes of padding. These are no use as a hint: they often hold the
+        # beginning of the next text ...
         nexts, total = np.array(starts), np.array(totals)
         n = np.maximum(0, nexts[:, None] - o - 12 - np.arange(16))
         fit = total + sum(
@@ -465,7 +488,9 @@ class Unpacker:
 class Picture:
     """Pixels as palette numbers, plus the certainty of each."""
 
-    def __init__(self, record, hints=()):
+    def __init__(self, record, hints=(), others=()):
+        """hints: sizes of this picture according to the pages, others: sizes
+        of the other pictures of the file, both as (width, height)"""
         d, sure = record.data, record.sure
         if len(d) < 16:
             raise ValueError("too short")
@@ -487,7 +512,7 @@ class Picture:
             first, count = number(10, 16, 0, 255), number(12, 240, 1, 256)
             start = 14 + 3 * count
             raw = [(v & 63) * 255 // 63 for v in d[14:start]]
-            self.palette = [(0, 0, 0)] * first + list(
+            self.palette = (SYSTEM + [(0, 0, 0)] * 240)[:first] + list(
                 zip(raw[0::3], raw[1::3], raw[2::3]))
             self.palette = (self.palette + [(0, 0, 0)] * 256)[:256]
         self.body, self.sure = d[start:], sure[start:]
@@ -502,7 +527,12 @@ class Picture:
                           key=lambda h: fits(8, h) + 9 * (h == 0)) or None
         widths = {w: fits(6, w) - 8 * (w in [h[0] for h in hints])
                   for w in range(8, SCREEN[0] + 1)}
+        for w, n in collections.Counter(o[0] for o in others).items():
+            if w in widths:
+                widths[w] -= min(7, 3 + n)
         self.width = min(widths, key=widths.get)
+        if self.version == 0 and sure.min() < 1 and not self.is_pcx():
+            self.version = 1        # the version was misread
         self.extra = self.planes == 255 and self.width % 2
         if self.version != 0 and self.planes == 255:
             self.extra = 1
@@ -510,7 +540,12 @@ class Picture:
             return self.unpack_pcx()
         likely = [w for w in widths if widths[w] < widths[self.width] + 12]
         if len(likely) > 1:
-            self.width = self.guess_width(likely, widths)
+            self.width = self.guess_width(likely, widths,
+                                          {o[0] for o in others})
+        if self.height is None:
+            same = collections.Counter(h for w, h in others
+                                       if w == self.width and fits(8, h) < 9)
+            self.height = max(same, key=same.get, default=None)
         size = self.row_size(self.width)
         short = self.short_rows(self.width)
         unpacker = Unpacker(self.body, self.sure, size, short)
@@ -544,8 +579,9 @@ class Picture:
         """Expected share of rows without the extra pixel."""
         return 0 if self.planes != 255 else RARE if width % 2 else 1 - RARE
 
-    def guess_width(self, likely, penalty):
-        """The right width is the one at which the rows come out even."""
+    def guess_width(self, likely, penalty, known=()):
+        """The right width is the one at which the rows come out even.
+        known: widths of the other pictures, they are always tried."""
         sizes = {}
         for w in likely:
             size = self.row_size(w)
@@ -569,8 +605,11 @@ class Picture:
                                                for size in others):
                 order = order[:1]
         if len(order) > 4:
-            order = order[:1] + sorted(
-                order[1:], key=lambda size: cost(size, 700))[:3]
+            first = [size for size in order
+                     if size == order[0] or sizes[size][1] in known]
+            order = first + sorted(
+                (size for size in order if size not in first),
+                key=lambda size: cost(size, 700))[:3]
         if len(order) > 1:
             order = [min(order, key=lambda size: cost(size, 8000, True))]
         return sizes[order[0]][1]
@@ -651,6 +690,41 @@ class Picture:
             sure.append([0] * size)
         self.pixels(np.array(out[:self.height], np.uint8),
                     np.array(sure[:self.height], float))
+
+    def is_pcx(self):
+        """Is this really a version 0 picture? Its pixels have to add up to its
+        size, and it must not have the blocks of version 1.
+
+        Only undamaged stretches are counted. After a byte below 0xC0, a new
+        run or pixel begins in any case, so counting can start there."""
+        if not self.height:
+            return False
+        # In version 1, 0x80 and a length introduce pixels as they are. In
+        # photos, the next such block often follows right behind them.
+        body = np.frombuffer(bytes(self.body), np.uint8).astype(int)
+        good = self.sure == 1
+        at = np.flatnonzero((body[:-1] == 0x80) & good[:-1] & good[1:])
+        after = at + 2 + body[at + 1]
+        after = after[after < len(body)]
+        after = after[good[after]]
+        if len(after) and (body[after] == 0x80).mean() \
+                > 3 * (body[good] == 0x80).mean():
+            return False
+        pixels = used = 0
+        i, synced, end = 0, True, len(self.body)
+        while i < end:
+            run = self.body[i] >= 0xC0
+            if self.sure[i:i + 1 + run].min() < 1:
+                i, synced = i + 1, False
+            elif not synced:
+                i, synced = i + 1, not run
+            else:
+                pixels += self.body[i] & 63 if run else 1
+                used += 1 + run
+                i += 1 + run
+        size = self.width if self.planes == 255 \
+            else (self.width + 7) // 8 * self.planes
+        return 0.7 < pixels / max(1, used) * end / (size * self.height) < 1.4
 
     def unpack_pcx(self):
         size = (self.width + 7) // 8 * self.planes \
@@ -1151,9 +1225,8 @@ def find_index(path, data):
 
 
 def unpack_picture(job):
-    record, hints = job
     try:
-        return Picture(record, hints)
+        return Picture(*job)
     except ValueError as e:
         return str(e)
 
@@ -1180,6 +1253,14 @@ def extract(path, outdir, index_path=None, jobs=None, words="old"):
     records = find_records(src, index)
     print(f"{os.path.basename(path)}: {len(records)} records"
           + (f", index {os.path.basename(index_path)}" if index_path else ""))
+    at, holes = 0, []
+    for r in records:
+        if r.offset > at:
+            holes.append(r.offset - at)
+        at = (r.offset + 12 + len(r.data) + 15) // 16 * 16
+    if holes:
+        print(f"  {sum(holes)} bytes in {len(holes)} places belong to records "
+              "whose header is unreadable; they are left out")
 
     for folder, _ in FOLDERS.values():
         if folder and any(FOLDERS[r.kind][0] == folder for r in records):
@@ -1204,7 +1285,11 @@ def extract(path, outdir, index_path=None, jobs=None, words="old"):
 
     pictures = [r for r in records if r.kind == "picture"]
     sizes = picture_sizes(records)
-    work = [(r, sizes.get(r.number, ())) for r in pictures]
+    known = {id(r): struct.unpack_from("<HH", r.data, 6) for r in pictures
+             if len(r.data) > 10 and r.sure[6:10].min() > 0.8}
+    work = [(r, sizes.get(r.number, ()),
+             [size for k, size in known.items() if k != id(r)])
+            for r in pictures]
     order = sorted(range(len(work)), key=lambda i: -len(work[i][0].data))
     damaged = any(r.sure.min(initial=1) < 1 for r in pictures)
     jobs = jobs or min(8, max(1, (os.cpu_count() or 2) // 2))
