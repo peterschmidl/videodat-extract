@@ -13,9 +13,14 @@ A third test makes a recording with blended lines, as scaling from 576 to 480
 rows does, and checks tune.py and recover.py with the model for all lines. It
 needs ffmpeg and numpy.
 
+A fourth test makes a 50 fps recording that shows one field per frame and has
+lost whole frames, and checks tune.py and recover.py --second-field. It needs
+ffmpeg.
+
 The last tests pack pictures and a small database and check extract_vdb.py with
 intact and damaged copies of them. They need numpy.
 """
+import argparse
 import collections
 import os
 import random
@@ -150,6 +155,58 @@ def write_video(stream, path, width, bit_width, start, rows, pick, above=0):
         picture += bytes([20]) * (width * (height - above - len(rows)))
         proc.stdin.write(picture)
         before = now
+    proc.stdin.close()
+    assert proc.wait() == 0, "ffmpeg failed"
+
+
+def field_video(stream, path, lost=0.25):
+    """One field per frame at 50 fps, the first field with its lines two rows
+    higher than the second, as in the recording of April 1997. A quarter of
+    the frames is lost, and the second field is repeated to keep the time,
+    give or take a field, so the repeats do not show where frames are lost.
+    Now and then the capture repeated a whole frame."""
+    width, bit_width, start = 640, 6.0, 20.0
+    rnd, noise = random.Random(5), random.Random(6)
+    # weights of the two lines of a field in the rows of the picture
+    lines = [(0.2, 0), (0.8, 0), (1, 0), (0.5, 0.4), (0.1, 0.9), (0, 1),
+             (0, 0.5)]
+    rows = ([(0, 0)] + lines + [(0, 0)] * 8, [(0, 0)] * 3 + lines
+            + [(0, 0)] * 6)
+    cell = [int((x - start) / bit_width) if x >= start else 100
+            for x in range(width)]
+
+    def line(ten_bytes):
+        bits = []
+        for b in ten_bytes:
+            bits += encode_byte_cells(b)[:9] + [0]      # stop bits are dark
+        v = [bits[c] if c < 100 else 0 for c in cell]
+        return [sum(v[max(0, x - 2):x + 3]) / 5 for x in range(width)]
+
+    def picture(field, ten, ten2):
+        a, b = line(ten), line(ten2)
+        return b"".join(bytes(min(255, max(0, int(
+            15 + noise.gauss(0, 4) + 180 * (wa * x + wb * y))))
+            for x, y in zip(a, b)) for wa, wb in rows[field])
+
+    proc = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
+         "-s", f"{width}x16", "-r", "50", "-i", "-", "-c:v", "ffv1", path],
+        stdin=subprocess.PIPE)
+    frames = [stream[k:k + 40].ljust(40, b"\xFF")
+              for k in range(0, len(stream), 40)]
+    kept = [k for k in range(len(frames)) if not k or rnd.random() >= lost]
+    shown = 0                               # fields shown so far
+    for k, after in zip(kept, kept[1:] + [len(frames)]):
+        now = frames[k]
+        fields = [picture(0, now[:10], now[10:20]),
+                  picture(1, now[20:30], now[30:40])]
+        if rnd.random() < 0.03:
+            fields += fields                # the whole frame again
+        while shown + len(fields) < 2 * after + rnd.choice((-1, 0, 0, 1)):
+            fields.append(fields[1])        # the second field again
+        for p in fields:
+            proc.stdin.write(p)
+        shown += len(fields)
     proc.stdin.close()
     assert proc.wait() == 0, "ffmpeg failed"
 
@@ -307,6 +364,339 @@ def test_clear_lines():
           f"{better:.2%}, without the {1 - kept:.1%} uncertain ones {rest:.2%}")
     assert better < 0.6 * before and rest < 0.5 * better and kept > 0.8
     print("SELFTEST PASSED: estimate.py with blurred lines")
+
+
+def test_fields():
+    """A video with one field per frame: tune.py finds the rows of both
+    fields and their order, and recover.py puts them together again."""
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("test of one field per frame skipped: ffmpeg not found")
+        return
+    content = random.Random(7).randbytes(255 * 40)
+    tmp = tempfile.mkdtemp(prefix="vdat_")
+    video = os.path.join(tmp, "clip.mkv")
+    field_video(b"\xFF" * 5 + wdr_stream(content), video)
+    text = subprocess.run([sys.executable, "tune.py", video], check=True,
+                          stdout=subprocess.PIPE, text=True).stdout
+    print(text)
+    found = re.search(r"recover\.py .* --lines (\S+) --second-field (\S+) "
+                      r"--bit-width (\S+) --phase (\S+) -o", text)
+    assert found, "tune.py does not recognise one field per frame"
+    assert found.group(1, 2) == ("3,6", "5,8"), "wrong rows or order"
+    outdir = os.path.join(tmp, "out")
+    subprocess.run([sys.executable, "recover.py", video, "-o", outdir,
+                    "--lines", found[1], "--second-field", found[2],
+                    "--bit-width", found[3], "--phase", found[4]], check=True)
+    path = os.path.join(outdir, "TEST.BIN")
+    got = open(path, "rb").read()
+    assert len(got) == len(content), f"{len(got)} bytes"
+    gaps = read_list(path + ".missing.txt")
+    wrong = sum(got[i] != v for i, v in enumerate(content) if i not in gaps)
+    print(f"one field per frame: {len(content) - len(gaps)} of {len(content)}"
+          f" bytes recovered, {wrong} of them wrong")
+    assert len(gaps) < 0.25 * len(content) and not wrong
+    print("SELFTEST PASSED: recover.py with one field per frame")
+
+
+def test_lost_file_headers():
+    """recover.py also writes a file whose header block was lost: it begins
+    behind the end of the file before."""
+    def block(key, payload, size=255):
+        payload = list(payload) + [None] * (size - len(payload))
+        return key, payload, "ok" if None not in payload else "gaps", \
+            [None] * size
+
+    def header(name, size):
+        return bytes(4) + size.to_bytes(4, "little") + bytes(4) + \
+            bytes([len(name)]) + name.encode() + bytes(18 - len(name))
+
+    rnd = random.Random(8)
+    a, b, c = b"GIF89a" + rnd.randbytes(504), rnd.randbytes(300), \
+        bytes([0xFF, 0xD8, 0xFF, 0xE0, 0, 16]) + b"JFIF" + rnd.randbytes(245)
+    blocks = {
+        0: block(5, bytes(31), 31), 1: block(2, header("ONE.BIN", 300), 31),
+        2: block(4, b[:255]), 3: block(4, b[255:]), 4: block(3, bytes(7), 7),
+        # 5: header of a, not received at all
+        6: block(4, a[:255]), 7: block(4, a[255:]), 8: block(3, bytes(7), 7),
+        9: block(None, [None] * 14 + list(b"HO"), 31),
+        10: block(4, c), 11: block(3, bytes(7), 7), 12: block(1, bytes(7), 7)}
+    tmp = tempfile.mkdtemp(prefix="vdat_")
+    import recover
+    recover.write_outputs(blocks, tmp, 11025)
+    names = sorted(n for n in os.listdir(tmp) if not n.endswith(".txt"))
+    assert names == ["ONE.BIN", "_HO.JPG", "unnamed-5.GIF"], names
+    for name, want in zip(names, (b, c, a)):
+        with open(os.path.join(tmp, name), "rb") as f:
+            assert f.read() == want, name
+    # names from the links in a page: only what is certain
+    page = b'<HTML><IMG SRC="logo1.gif"><IMG SRC="logo2.gif">' \
+        b'<A HREF="info.htm"><IMG SRC="photo.jpg">'
+
+    def name(text):
+        return [None if c == "_" else ord(c) for c in text]
+    assert recover.names_from_pages({
+        "A.HTM": (name("A.HTM"), page), "_HO.JPG": (name("_HO___.JP_"), c),
+        "LOG.GIF": (name("LOG__.GIF"), a), "INFO.HTM": (name("INFO.HTM"), b),
+        "unnamed-5.GIF": (name("____________"), a)}) == {}
+    assert recover.names_from_pages({
+        "A.HTM": (name("A.HTM"), page), "_HO.JPG": (name("_HO_______"), c),
+        "LO.GIF": (name("LO__2____"), a)}) == {
+            "_HO.JPG": "PHOTO.JPG", "LO.GIF": "LOGO2.GIF"}
+    # the second one could be both, but the first one leaves only LOGO1
+    assert recover.names_from_pages({
+        "A.HTM": (name("A.HTM"), page), "O2.GIF": (name("___O2____"), a),
+        "O_.GIF": (name("___O____F\0\0"), a)}) == {
+            "O2.GIF": "LOGO2.GIF", "O_.GIF": "LOGO1.GIF"}
+    # a page with a gap is made readable, unless it is wanted as received
+    text = b"<HTML><BODY><P>Hallo</P></BODY></HTML>"
+    page = list(text)
+    page[17:19] = [None] * 2
+    blocks = {
+        0: block(5, bytes(31), 31), 1: block(2, header("A.HTM", 38), 31),
+        2: block(4, page, 38), 3: block(3, bytes(7), 7),
+        4: block(1, bytes(7), 7)}
+    args = argparse.Namespace(outdir=tmp, rate=11025, as_received=True)
+    for want in (text[:17] + bytes(2) + text[19:],
+                 b"<HTML><BODY><P>Ha[...]o</P></BODY></HTML>"):
+        recover.write_files(blocks, args)
+        with open(os.path.join(tmp, "A.HTM"), "rb") as f:
+            assert f.read() == want, want
+        gaps = os.path.join(tmp, "A.HTM.missing.txt")
+        assert os.path.exists(gaps) == args.as_received
+        args.as_received = False
+    print("SELFTEST PASSED: recover.py with lost file headers")
+
+
+def test_pages():
+    """repair_pages.py: pages with gaps, and corrections made by hand, which
+    have to be there again after another run."""
+    import repair_pages
+    tmp = tempfile.mkdtemp(prefix="vdat_")
+    repair_pages.KNOWN_FIXES = os.path.join(tmp, "known_fixes")
+    out = os.path.join(tmp, "out")
+    os.makedirs(out)
+    page = ("<HTML><HEAD><TITLE>Test</TITLE></HEAD>\r\n<BODY>\r\n" + "".join(
+        f"<P>Zeile {i} mit etwas Text &uuml;ber die Sendung</P>\r\n"
+        for i in range(30)) + '<A HREF="info.htm" TARGET="main">Infos</A>\r\n'
+        '<IMG SRC="logo.gif" WIDTH=20 HEIGHT=10>\r\n</BODY>\r\n</HTML>\r\n')
+
+    def lose(text, *gaps):
+        data = list(text.encode("latin-1"))
+        for word, n in gaps:
+            at = text.index(word)
+            data[at:at + n] = [None] * n
+        return data
+
+    def put(name, data):
+        with open(os.path.join(out, name), "wb") as f:
+            f.write(bytes(v or 0 for v in data))
+        with open(os.path.join(out, name) + ".missing.txt", "w") as f:
+            f.writelines(f"{i}-{i}\n" for i, v in enumerate(data)
+                         if v is None)
+
+    def get(name):
+        with open(os.path.join(out, name), "rb") as f:
+            return f.read().decode("latin-1")
+
+    gaps = [("/TITLE>", 3), ("eile 7 ", 7), ("ml;ber", 9), ("fo.htm", 8),
+            ("H=20 H", 12)]
+    put("INFO.HTM", list(page.encode()))
+    put("LOGO.GIF", [None] * 5)
+    put("unnamed-5.HTM", lose(page, *gaps))
+    # by rules
+    repair_pages.repair(out)
+    text = get("unnamed-5.HTM")
+    assert "\0" not in text and "<TITLE>Test</TITLE>" in text, text
+    assert 'HREF="info.htm" TARGET="main">Infos' in text, text
+    # INFO.HTM has the same tag, but for a text this is no proof
+    assert '<IMG SRC="logo.gif" WIDTH=20 HEIGHT=10>' in text, text
+    assert "<P>Z[...]mit" in text, text
+    assert repair_pages.fill_gaps('<P>A<IMG SRC="a.gif" WID\0\0>B') == \
+        '<P>A<IMG SRC="a.gif">[...]B'
+    assert get("INFO.HTM") == page
+    # by hand, and saved
+    better = text.replace("Z[...]mit", "Zeile 7 mit").replace("Infos", "Mehr")
+    with open(os.path.join(out, "unnamed-5.HTM"), "wb") as f:
+        f.write(better.encode("latin-1"))
+    repair_pages.main([out, "--save", "test"])
+    path = os.path.join(repair_pages.KNOWN_FIXES, "test.json")
+    with open(path) as f:
+        c = f.read()
+    with open(path, "w") as f:
+        f.write(c.replace('"names": {}', '"names": {"unnamed-5.HTM": "A.HTM"}')
+                .replace('"unnamed-5.HTM": "', '"A.HTM": "', 2)
+                .replace('"A.HTM": "A.HTM"', '"unnamed-5.HTM": "A.HTM"')
+                .replace('"unnamed-5.HTM": [', '"A.HTM": ['))
+    # another run: the same, then with less and with more received
+    for change in ([], [("eile 20", 30)], None):
+        before = repair_pages.pages_made(out)
+        put("unnamed-5.HTM", lose(page, *gaps, *change) if change is not None
+            else lose(page, *gaps[1:]))
+        repair_pages.repair(out, ["unnamed-5.HTM"])
+        repair_pages.keep_edited(out, before)
+        text = get("A.HTM")
+        assert "\0" not in text and "Zeile 7 mit" in text, text
+        assert ">Mehr</A>" in text, text
+        assert change != [] or text == better, text
+        assert not os.path.exists(os.path.join(out, "unnamed-5.HTM"))
+    # a page edited by hand, but not saved, is not lost
+    with open(os.path.join(out, "A.HTM"), "wb") as f:
+        f.write(b"my own page")
+    before = repair_pages.pages_made(out)
+    put("A.HTM", lose(page, *gaps))
+    repair_pages.repair(out, ["A.HTM"])
+    repair_pages.keep_edited(out, before)
+    assert get("A.HTM") == better and get("A.HTM.old") == "my own page"
+    # another broadcast with the same names
+    put("A.HTM", lose(page.replace("Sendung", "Technik"), *gaps))
+    os.remove(os.path.join(out, "damaged", "A.HTM"))
+    repair_pages.repair(out)
+    assert "Mehr" not in get("A.HTM") and "Technik" in get("A.HTM")
+    print("SELFTEST PASSED: repair_pages.py")
+
+
+def gif_file(rows, palette, code_size, interlaced):
+    """A GIF file, as an encoder writes it."""
+    clear = 1 << code_size
+    table, codes, last = {}, [(clear, code_size + 1)], None
+    width, new, order = code_size + 1, clear + 2, range(len(rows))
+    if interlaced:
+        order = [y for a, step in ((0, 8), (4, 8), (2, 4), (1, 2))
+                 for y in range(a, len(rows), step)]
+    for v in (v for y in order for v in rows[y]):
+        if last is None:
+            last = v
+        elif (last, v) in table:
+            last = table[last, v]
+        else:
+            codes.append((last, width))
+            if new < 4096:
+                table[last, v] = new
+                width += new == 1 << width and width < 12
+                new += 1
+            last = v
+    codes += [(last, width), (clear + 1, width + (new == 1 << width))]
+    bits = size = 0
+    for code, n in codes:
+        bits, size = bits | code << size, size + n
+    data = bits.to_bytes((size + 7) // 8, "little")
+    w, h = struct.pack("<H", len(rows[0])), struct.pack("<H", len(rows))
+    return (b"GIF89a" + w + h + bytes([0xF0 | code_size - 1, 0, 0])
+            + bytes(v for c in palette for v in c) + b"," + bytes(4) + w + h
+            + bytes([64 * interlaced, code_size])
+            + b"".join(bytes([len(data[i:i + 254])]) + data[i:i + 254]
+                       for i in range(0, len(data), 254)) + b"\0;")
+
+
+def test_pictures():
+    """repair_pictures.py: intact files give the exact picture, and damaged
+    ones a similar one, also if the size was lost."""
+    try:
+        import numpy as np
+    except ImportError:
+        print("test of damaged pictures skipped: numpy not found")
+        return
+    import damaged_gif
+    import damaged_jpeg
+    import repair_pictures
+    tmp = tempfile.mkdtemp(prefix="vdat_")
+    y, x = np.mgrid[:200, :240]
+    rnd = np.random.default_rng(3)
+    # a photo: soft shapes, some edges and grain
+    photo = (90 + 70 * np.sin(x / 31) * np.cos(y / 23) + 40 * (
+        (x - 120) ** 2 + (y - 90) ** 2 < 3600) - 50 * (
+        np.abs(x - y - 40) < 12) + rnd.normal(0, 3, x.shape))
+    colour = [128 + 30 * np.sin(y / 40), 128 + 40 * np.cos(x / 50)]
+    # a drawing: a frame, a disc, stripes and dots
+    drawing = np.zeros((90, 120), int)
+    y, x = np.mgrid[:90, :120]
+    drawing[(x - 40) ** 2 + (y - 40) ** 2 < 900] = 3
+    drawing[(y % 12 < 4) & (x > 75) & (x < 110)] = 5
+    drawing[(x + y) % 2 * ((x - 45) ** 2 + (y - 35) ** 2 < 200) > 0] = 6
+    drawing[[0, -1]] = drawing[:, [0, -1]] = 1
+    palette = [(255, 255, 255), (0, 0, 0), (0, 0, 255), (90, 200, 90),
+               (255, 0, 0), (200, 200, 0), (60, 60, 60), (0, 255, 255)] * 2
+    files = {"GREY.JPG": damaged_jpeg.encode([photo], 60),
+             "COLOUR.JPG": damaged_jpeg.encode([photo, *colour], 50),
+             "PLAIN.GIF": gif_file(drawing.tolist(), palette, 4, False),
+             "LACED.GIF": gif_file(drawing.tolist(), palette, 4, True)}
+    # what is lost: (first byte as a share of the file, number of bytes)
+    gaps = {"GREY.JPG": [(0.4, 40), (0.6, 80), (0.8, 40)],
+            "COLOUR.JPG": [(0.03, 40), (0.45, 40), (0.7, 80)],
+            "PLAIN.GIF": [(0.7, 20)], "LACED.GIF": [(0.8, 20)]}
+    for name, data in files.items():
+        with open(os.path.join(tmp, name), "wb") as f:
+            f.write(data)
+        kind = repair_pictures.kind_of(name, list(data))
+        whole = repair_pictures.Job(name, list(data), kind)
+        broken = list(data)
+        for share, n in gaps[name]:
+            a = int(share * len(data))
+            broken[a:a + n] = [None] * n
+        broken = repair_pictures.Job(name, broken, kind)
+        for job in (whole, broken):
+            job.prepare([], None)
+            assert not job.error, f"{name}: {job.error}"
+            if kind == "gif":
+                got = repair_pictures.repair_gif(job.header, job.image, 20)
+                job.pixels = got[0]
+            else:
+                job.pixels = max((repair_pictures.repair_jpeg(
+                    job.header, job.data, reach)
+                    for reach in repair_pictures.REACHES),
+                    key=lambda v: v[2])[0].astype(int)
+        if kind == "gif":
+            assert (whole.pixels == drawing).all(), f"{name} read wrongly"
+            right = (broken.pixels == drawing).mean()
+        else:
+            light = whole.pixels @ [0.299, 0.587, 0.114]
+            error = np.abs(light - np.clip(photo, 0, 255)).mean()
+            assert error < 5, f"{name} read wrongly: {error:.1f}"
+            h, w = min(len(broken.pixels), 200), 240
+            assert broken.pixels.shape[1] == w, broken.pixels.shape
+            right = (np.abs(broken.pixels[:h] - whole.pixels[:h])
+                     .max(2) < 25).mean()
+        lost = sum(n for _, n in gaps[name])
+        print(f"{name:<11}: {lost} of {len(data)} bytes lost, "
+              f"{100 * right:.0f}% of the pixels right")
+        assert right > 0.8, name
+    # rows of an interlaced picture that could not be read: as those above
+    rows, _ = damaged_gif.row_order(90, True)
+    picture = drawing * 1
+    for y in rows[45:]:
+        picture[y] = 0
+    damaged_gif.fill_rows(picture, rows, 45 * 120)
+    assert (picture == drawing[np.arange(90) // 2 * 2]).all()
+    for number, step in ((1, 8), (2, 4), (3, 2)):
+        assert (repair_pictures.first_passes(drawing, number)
+                == drawing[np.arange(90) // step * step]).all()
+    # the tool as a whole
+    name = os.path.join(tmp, "GREY.JPG")
+    with open(name + ".missing.txt", "w") as f:
+        f.write("# test\n1500-1539\n2900-2939\n")
+    before = repair_pictures.read_file(name)
+    for _ in range(2):                  # the second time from damaged/
+        subprocess.run([sys.executable, "repair_pictures.py", tmp],
+                       check=True)
+        # only the one with gaps is replaced, and what was received is kept
+        kept = os.path.join(tmp, "damaged")
+        assert sorted(os.listdir(kept)) == \
+            ["GREY.JPG", "GREY.JPG.missing.txt"]
+        assert repair_pictures.read_file(
+            os.path.join(kept, "GREY.JPG")) == before
+        assert sorted(os.listdir(tmp)) == sorted([*files, "damaged"])
+        made = repair_pictures.read_file(name)
+        assert repair_pictures.repaired(made)
+        again = damaged_jpeg.decode(damaged_jpeg.Header(made), made)[0]
+        assert again.shape == (200, 240, 3)
+        assert np.abs(again[:, :, 0] - np.clip(photo, 0, 255)).mean() < 8
+    # a repaired GIF is a GIF again
+    header = damaged_gif.Header(list(files["LACED.GIF"]))
+    made, _ = damaged_gif.encode(header, drawing, b"test")
+    header = damaged_gif.Header(list(made))
+    assert (damaged_gif.decode(header, header.data)[0] == drawing).all()
+    assert header.palette[:24] == [v for c in palette[:8] for v in c]
+    print("SELFTEST PASSED: repair_pictures.py")
 
 
 def test_blended():
@@ -934,6 +1324,10 @@ if __name__ == "__main__":
     test_dropped_frames()
     test_clear_lines()
     test_blended()
+    test_fields()
+    test_lost_file_headers()
+    test_pages()
+    test_pictures()
     test_row_lengths()
     test_picture_version()
     test_damaged_headers()

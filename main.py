@@ -60,15 +60,21 @@ def probe_dimensions(path):
         return None
 
 
-def iter_frames(path, width, height, raw_input):
-    """Yield each frame as a `bytes` block of width*height gray samples."""
+def iter_frames(path, width, height, raw_input, start=0):
+    """Yield each frame as a `bytes` block of width*height gray samples.
+
+    start: seconds to skip. A raw stream has no frame rate, 25 is assumed; it
+    must be a file then, not '-'."""
     frame_size = width * height
     if raw_input:
         src = open(path, "rb") if path != "-" else sys.stdin.buffer
+        if start:
+            src.seek(int(start * 25) * frame_size)
         proc = None
     else:
         proc = subprocess.Popen(
-            ["ffmpeg", "-v", "error", "-i", path,
+            ["ffmpeg", "-v", "error",
+             *(["-ss", f"{start:.3f}"] if start else []), "-i", path,
              # one output frame per stored frame: the default sync mode
              # duplicates/drops frames, which corrupts the byte stream
              "-fps_mode", "passthrough",

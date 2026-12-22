@@ -17,12 +17,20 @@ still contains those lines and recovers the data.
 | Every VideoDat line survives, in order (both fields, no dropped frames) | `main.py` |
 | Deinterlaced and/or frame-rate converted video, e.g. a typical MP4 | `recover.py`, usually with `--estimate` |
 | Both fields are there, but the picture was scaled to 480 rows (e.g. 640x480), so neighbouring data lines are blended | `recover.py` with `--estimate` and a model that separates the lines |
+| Each frame shows only one field, the two fields in turn (video at 50 frames per second) | `recover.py` with `--second-field` |
 
 Not sure? Run `tune.py` first. It analyses the video and prints the right
 command with all settings:
 
 ```sh
 python tune.py capture.mp4
+```
+
+It looks at the first 600 frames (12 to 24 seconds). If the data starts later in
+the recording, say where to begin:
+
+```sh
+python tune.py capture.mp4 --start 1:30
 ```
 
 `main.py` is the port of MultiDec's decoder. It needs an unbroken byte stream:
@@ -41,6 +49,12 @@ electronic magazine with pages, texts, pictures and sounds:
 ```sh
 python extract_vdb.py out/WDRCC-03.VDB
 ```
+
+If the recovered files include HTML pages or GIF and JPEG pictures with gaps,
+`recover.py` makes them readable at the end, so that the pages can be used with
+their links and pictures. The files as they were received are kept in the folder
+`damaged`. With `--as-received`, nothing is repaired. The two tools for this,
+`repair_pages.py` and `repair_pictures.py`, can also be called for a folder.
 
 ## What they produce
 
@@ -61,7 +75,9 @@ python extract_vdb.py out/WDRCC-03.VDB
 | Payload fragment (gaps `0x80`), if the clip contains no start-of-file block | `<outdir>/fragment_LBNxx-yy.bin` |
 | Audio preview with interpolated gaps, for fragments and voice files | `<outdir>/*_preview.wav` |
 
-Characters of a file name that were not captured are replaced by `_`.
+Characters of a file name that were not captured are replaced by `_`, unless the
+HTML pages contain exactly one link without a file that fits. If two files end up
+with the same name, `-2`, `-3` and so on is added to the later ones.
 
 `extract_vdb.py`:
 
@@ -73,6 +89,16 @@ Characters of a file name that were not captured are replaced by `_`.
 | Sounds; music stays in its original format | `<outdir>/sounds/*.wav`, `*.cmf` |
 | Contents that could not be identified, and programme entries | `<outdir>/unknown/*.bin`, `<outdir>/programs/*.bin` |
 | Words with estimated letters that were corrected, as read and as corrected | `<outdir>/corrections.txt` |
+
+`repair_pages.py` and `repair_pictures.py` (called by `recover.py`):
+
+| Output | File |
+|---|---|
+| Each HTML page that had gaps | `<outdir>/<file>` |
+| Each GIF or JPEG picture that had gaps, as far as it can be read | `<outdir>/<file>`, or in the folder given with `-o` |
+| The page or picture as it was received, and the list of its gaps | `<outdir>/damaged/<file>`, `<outdir>/damaged/<file>.missing.txt` |
+| A page corrected by hand that a new run has replaced | `<outdir>/<file>.old` |
+| With `repair_pictures.py --mark`: the picture with the parts not received in magenta | `<outdir>/<file>.png` |
 
 ## Frame format
 
@@ -134,8 +160,9 @@ See the related projects below.
 
 No third-party Python packages, with two exceptions:
 
-- `recover.py --estimate` and `extract_vdb.py` need `numpy` (`python -m pip install numpy`, or
-  `sudo apt install python3-numpy` on Debian and Ubuntu).
+- `recover.py --estimate`, `extract_vdb.py` and `repair_pictures.py` need `numpy`
+  (`python -m pip install numpy`, or `sudo apt install python3-numpy` on Debian
+  and Ubuntu).
 - `train_estimate.py`, which is only needed to make new models, also needs
   PyTorch.
 
@@ -157,6 +184,8 @@ bit, are those of the original BT848 capture card and rarely fit a video file.)
 
 ```sh
 python tune.py capture.mkv
+# if the data signal starts late:
+python tune.py capture.mkv --start 1:30
 # or, for a raw gray dump:
 python tune.py dump.gray --raw-input --width 768 --height 576
 ```
@@ -188,8 +217,31 @@ correct checksums. A row that only shows a weaker copy of the line above it does
 not count as a line of its own. If the second field is faintly visible,
 `tune.py` tests the included models in the same way as `recover.py` (see below)
 and recommends `--estimate` only if one of them fits.
-If the recording starts without a data signal, raise `--max-frames` (default
-600).
+
+If each frame shows only one field, the frames show the two fields in turn, and
+their data lines lie in different rows. `tune.py` then names the rows of both
+fields:
+
+```
+fields       : one per frame, in turn; data lines in rows 2,5 and in rows 4,7
+field order  : rows 2,5 first; the copies of the blocks disagree in 21.4%
+               of the bytes received twice, the other way round in 37.0%
+
+Each frame shows only one field (the video was converted to 50 frames per second):
+use recover.py, which puts the fields of each frame together again
+
+  python3 recover.py WDR_4_97.mp4 --lines 2,5 --second-field 4,7 --bit-width 9.0 --phase 46.6 -o out
+```
+
+To find out which field was sent first, `tune.py` puts the fields together both
+ways round and keeps the way in which the two copies of the blocks agree better.
+For this it reads up to 3,000 frames. It needs a video file: a raw dump has no
+frame rate.
+
+`tune.py` analyses the first 600 frames (`--max-frames`). If the recording
+starts without a data signal, say where to begin with `--start`, in seconds or
+as `M:SS` or `H:MM:SS`. A raw dump has no frame rate, so 25 frames per second
+are assumed. The other tools need no such option: they read the whole recording.
 
 ## Usage: `main.py`
 
@@ -230,6 +282,7 @@ python recover.py capture.mp4 -o out
 | `--estimate` | fill gaps from the faint second field |
 | `--model FILE` | model for `--estimate` (default: `models/faint-field.npz`) |
 | `--first-row N` | picture row where the data lines begin, for `--estimate` (default: 0, the top row) |
+| `--second-field 4,7` | the data lines of the other field, if each frame shows only one field; `--lines` then gives those of the field sent first (see below) |
 
 The defaults fit an 854x474 capture whose data sits in rows 0 and 2.
 
@@ -307,175 +360,166 @@ python train_estimate.py capture.mp4 --all-lines --bit-width 6.155 --phase 22.4 
 The training needs no finished example. It starts with a rough guess from the
 brightness levels and then learns from the blocks whose checksum is correct.
 
-## Usage: `extract_vdb.py`
+## One field per frame (`--second-field`)
+
+Some converters make 50 frames per second out of the 25 interlaced ones: each
+field becomes a frame of its own, stretched to the full height. The frames then
+show the two fields in turn, and the data lines of the two fields lie in
+different rows. Both fields are clear, so nothing has to be estimated:
 
 ```sh
-python extract_vdb.py out/WDRCC-03.VDB
+python recover.py capture.mp4 --lines 2,5 --second-field 4,7 --bit-width 9.0 --phase 46.6 -o out
 ```
 
-This creates the folder `out/WDRCC-03`. Open its `index.html` in a browser.
+`recover.py` reads in each frame the field it shows and puts each field sent
+first together with the field after it. This gives all 40 bytes of a broadcast
+frame. `--estimate` cannot be used with it.
 
-| Option | Meaning |
-|---|---|
-| `-o FOLDER` | output folder (default: name of the `.VDB` without its ending, next to it) |
-| `--idx FILE` | the `.IDX` of the database (default: looked up next to it) |
-| `--jobs N` | number of pictures to unpack at the same time |
-| `--spelling old\|new` | German spelling of the texts, for the correction of estimated letters: `old` (before the reform of 1996, the default) or `new` |
-| `--no-correct` | leave the estimated letters of the texts as they are |
+Such recordings can still have many gaps. In the recording from 1997 (see below),
+about a quarter of the frames is missing, and the capture repeats fields at
+irregular times to make up for the time. The time at which a frame was shown
+tells which broadcast frame it is, but only to within a few frames. The block
+headers fix where the frames with a header belong. For the frames between two
+headers, `recover.py` tries the possible arrangements, together with the frames
+that hold the other copy of the same blocks, and keeps the one in which both
+copies agree best and which fits the times. Then it looks for places for the
+frames and single fields that were left over. A frame that another arrangement,
+almost as good, puts somewhere else is left out, and its bytes count as missing.
+`recover.py` prints how many frames that affects:
 
-Keep the `.IDX`, `.missing.txt` and `.estimated.txt` files next to the `.VDB`.
-The tool uses them to find records with a damaged header and to see which bytes
-it can trust. In the pictures, a single wrong control byte would garble
-everything after it, so the tool looks for the reading in which all rows come
-out complete and fit the rows above. With many gaps this takes several minutes.
+```
+placement    : 30876 frames and single fields placed, 2720 left out because their place is uncertain
+```
 
-How damage shows in the result:
+## HTML pages with gaps (`repair_pages.py`)
 
-- A middle dot (`·`) stands for a character that was never received. In
-  `index.html`, uncertain characters are paler.
-- Estimated letters are corrected with a German word list (`spelling.py`, see
-  `--spelling`). An
-  estimated letter is often wrong in a single bit: "Dadurcj" is "Dadurch" with
-  one bit turned over. The tool tries the likely misreadings of every uncertain
-  letter and keeps the reading that fits the word list and the words found
-  undamaged elsewhere in the magazine. It changes a letter only if that
-  reading is clearly the most likely one, and fills a gap only if a word lacks
-  at most three letters. Received letters, words in capitals and numbers stay
-  as they are. In `index.html`, corrected words have a dotted line; the mouse
-  shows what was read. `corrections.txt` lists them all. Tested with known
-  texts and the damage of the March 1995 recording, the correction repaired
-  about half of the damaged words (826 of 1,756) and spoiled one correct word
-  for every 24 it repaired. The `.VDB` itself is not changed.
-- Pixels that were never received are copied from the row above. Gaps in the
-  colour table of a photo are filled with colours that fit the neighbouring
-  pixels.
-- In a piece of music (`.cmf`), a single wrong byte would make a player fall
-  silent for minutes. The tool therefore changes damaged bytes so that the
-  events can be read up to the end, and prints how many it changed. Single
-  notes can still be wrong. The `.VDB` keeps the original bytes.
-- If the size of a picture was not received, the tool tries the sizes of the
-  other pictures in the file as well.
-- A text whose header is unreadable is recognized by its contents. Other records
-  without a readable header are left out. The tool prints how many bytes this
-  affects.
-- Grey areas on a page stand for texts or pictures that are missing. Small grey
-  squares are symbols that were part of the original viewer program.
-- Records that were replaced by a newer version but are still in the file are
-  saved with `_old` in their name.
+This works for the `.htm` and `.html` files of every recording:
 
-Fonts and text sizes are approximations, because the original fonts are not in
-the file.
+- Lost text is shown as `[...]`. Nothing is guessed.
+- A link of which the end was lost is completed if only one file fits.
+- A tag is completed if the same place is found elsewhere in the pages. The number
+  of lost characters is known exactly, so there is hardly a doubt: in a test with
+  gaps made in received pages, a third of the lost characters of tags came back,
+  and none was wrong.
+- Other broken tags are closed or taken out.
 
-## Worked example: a deinterlaced broadcast recording
-
-The recordings themselves are not part of this repository. The figures below
-come from an 854x474 h264 MP4 (45 minutes) of a 1995 WDR Computerclub broadcast
-whose data lines survived in the top image rows.
+What only a person can tell can be corrected by hand, once. Edit the pages in the
+output folder, then save the corrections:
 
 ```sh
-python recover.py WDR.mp4 --estimate -o out
+python repair_pages.py out --save my-recording
 ```
 
-The transmission is named `WDRCC-03` and dated 11 March 1995:
+They are written to `known_fixes/my-recording.json`, and every later run of
+`recover.py` applies them. Nothing has to be chosen for this: the corrections are
+found by the content of the files, so they are never applied to another broadcast.
+If a better run receives more than before, what was received takes precedence. A
+page that was edited, but not saved, is kept as `<file>.old` when a new run
+replaces it.
 
-| File | Size | Received | Estimated | Still missing | Expected to be right |
-|---|---|---|---|---|---|
-| `WDRCC-03.VDB` (container, starts with a voice clip) | 911,872 bytes | 77.1 % | 19.2 % | 3.7 % | about 95 % |
-| `WDRCC-03.IDX` | 378 bytes | 54.8 % | 12.4 % | 32.8 % | about 66 % |
-| `WDRCC-03.EXE` (LHa self-extracting archive) | 289,858 bytes | 76.4 % | 18.0 % | 5.6 % | about 92 % |
+The file also has room for names of files that were lost (`names`) and the number
+of passes for interlaced pictures (`pictures`), see
+[known_fixes/cc-report-160.json](known_fixes/cc-report-160.json).
 
-Without `--estimate`, only the bytes in the "Received" column are written and
-all others stay missing.
+## Pictures with gaps (`repair_pictures.py`)
 
-**Why not 100 %?** Compression is not the problem; almost every line decodes
-without framing errors. Part of the data is missing from the video:
+GIF and JPEG pictures are compressed. A lost byte spoils everything behind it,
+because the place in the picture, the brightness (JPEG) and the meaning of the
+codes (GIF) depend on what came before. `repair_pictures.py` finds these out
+again from the picture itself:
 
-- Deinterlacing kept only one field per frame clearly, so only 20 of the 40
-  bytes sent per frame can be read directly. The other 20 are only faintly
-  visible and have to be estimated.
-- Converting 25 to 24.486 fps dropped one frame in every 47.6.
-- Each block is sent only twice, and the second copy fills only part of the
-  gaps of the first.
-
-On a section that was not used for training, the model read 94.7 % of the hidden
-bits correctly (92.4 % in the October 1994 recording), and the certainty it
-states matched the real error rate within half a percentage point.
-
-From this damaged `.VDB`, `extract_vdb.py` restores 41 of the 45 pages (a few of
-them empty or incomplete), 60 texts, 14 pictures, 2 documents and the opening
-sound. Most texts read well, with single wrong or missing letters. The photos
-are clearly recognisable. The drawings with 16 colours suffer more, because they
-are packed more tightly.
-
-Guaranteed complete files still need a capture with **both fields intact**, i.e.
-interlaced and at the original 25 fps.
-
-## Worked example: a recording from 1994
-
-A 640x480 h264 MP4 (45 minutes, 25 fps) of the WDR Computerclub broadcast of
-October 1994 was deinterlaced like the recording above, but scaled differently.
-`tune.py` finds two data lines in rows 0 and 2 and a faint second field, which
-the included model reads:
+- JPEG: behind a gap, it looks for the bit at which the data can be read again,
+  and puts the piece where its upper edge continues the picture above. Then it
+  adjusts the brightness and colour of all pieces to each other.
+- GIF: it tries how many pixels a gap may have covered, and keeps what fits best
+  with the rows above. Pictures of the same size that are finished serve as an
+  example, for instance the same button in another colour.
+- Gaps in the file header are closed with what the programs of the time used to
+  write, and with the headers of the other pictures in the folder. If the size of
+  a JPEG picture was lost, it is found from the picture. If that fails, give it
+  with `--size 368x278`.
 
 ```sh
-python recover.py WDR_10_94.mp4 --lines 0,2 --bit-width 5.964 --phase 28.2 --estimate -o out
-python extract_vdb.py out/WDRCC-10.VDB
+python repair_pictures.py out                   # all pictures with gaps
+python repair_pictures.py out/BEATE.JPG --mark  # one picture, lost parts marked
 ```
 
-In 1994 the data channel had the address 05 instead of 86; `recover.py` finds it
-by itself. The transmission is named `WDRCC-10`, the database is dated
-19 October 1994:
+JPEG pictures take seconds, GIF pictures up to a few minutes (`--seconds` limits
+each step). Each picture is written as soon as it is ready, and again if a better
+result is found. It gets the name of the damaged one, which is moved to the folder
+`damaged`. Calling the tool again starts from the files in this folder.
 
-| File | Size | Received | Estimated | Still missing |
-|---|---|---|---|---|
-| `WDRCC-10.VDB` | 925,056 bytes | 75.6 % | 21.4 % | 3.0 % |
-| index (name not received, written as `____________`) | 765 bytes | 25.4 % | 10.6 % | 64.1 % |
-| `WDRCC-10.EXE` (written as `WDRCC-10.E__`) | 165,843 bytes | 77.1 % | 18.6 % | 4.3 % |
+Interlaced GIF pictures are sent in four passes: every 8th row first, then the
+rows between them. If the later rows turn out to be misplaced, `--passes 2` shows
+only the first two passes, coarse but clearer. In the 1997 recording, this helps
+with `LOGO2.GIF`.
 
-This recording is worse than the one from March 1995: it has a lower
-resolution, so neighbouring bits run into each other. Of the bytes received
-twice, 1.49 % differ in one bit (0.17 % in March). `recover.py` therefore reads
-the clear lines again with a filter, which lowers this to 0.28 %.
+**The result is a reconstruction.** Lost parts are filled in from their
+surroundings, and pieces can be out of place. A comment in each file says so. With
+`--mark`, a PNG file shows the pixels that were not received in magenta. JPEG
+pictures are compressed once more, so use the files in `damaged` for any further
+work.
 
-From this `.VDB`, `extract_vdb.py` restores 52 pages, 73 texts, 20 pictures, the
-opening voice clip and a piece of music. About 3 % of the characters in the
-texts are missing. Do not expect clean pictures: all but one are easy to
-recognize and the text in them is mostly readable, but in some of the large
-screenshots, groups of rows are still shifted sideways, and one drawing is
-largely destroyed. The index is too damaged to be used, but it is not needed.
+JPEG pictures survive gaps much better than GIF pictures: large GIF drawings with
+several gaps often stay unreadable. Of an animated GIF with gaps in the later
+pictures, only the first picture is written.
 
-## Worked example: a recording with blended lines
+## Worked example: a recording with one field per frame
 
-A 642x480 h264 MP4 (45 minutes, 25 fps) of the WDR Computerclub broadcast of
-June 1995 still contains both fields, but the picture was scaled from 576 to
-480 rows. `tune.py` finds three different data lines, none with a correct
-checksum, and recommends the model `blended-lines.npz`:
+A 960x720 h264 MP4 (30 minutes, 50 fps) of the WDR Computerclub broadcast of
+5 April 1997 (CC Report 160) shows one field per frame. The data signal begins
+after 18 seconds, so `tune.py` needs `--start`:
 
 ```sh
-python recover.py WDR_6_95.mp4 --bit-width 6.155 --phase 22.4 --estimate --model models/blended-lines.npz -o out
-python extract_vdb.py out/WDRCC-06.VDB
+python tune.py WDR_4_97.mp4 --start 20
+python recover.py WDR_4_97.mp4 --lines 2,5 --second-field 4,7 --bit-width 9.0 --phase 46.6 -o out
 ```
 
-The checksum confirms 93.6 % of all blocks. The transmission is named `WDRCC-06`
-and dated 17 June 1995:
+In 1997 the data channel had the address E7. Of the 90,727 frames of the video,
+the fields of 32,110 broadcast frames are put together. The transmission consists
+of 40 files, HTML pages with their pictures and a program; the newest are dated
+14 March 1997:
 
-| File | Size | Received | Estimated | Still missing |
-|---|---|---|---|---|
-| `WDRCC-06.VDB` | 836,176 bytes | 98.6 % | 0.8 % | 0.6 % |
-| `WDRCC-06.IDX` (written as `WDRCC-0_____`) | 336 bytes | 56.0 % | 7.1 % | 36.9 % |
-| `WDRCC-06.EXE` | 229,025 bytes | 95.3 % | 3.0 % | 1.7 % |
+| File | Size | Received |
+|---|---|---|
+| `SOFTR03.EXE` | 494,635 bytes | 90.4 % |
+| name not received, written as `unnamed-700.JPG` | 47,483 bytes | 91.6 % |
+| `INFO01.HTM` | 38,055 bytes | 93.1 % |
+| `INFO03.HTM` | 32,130 bytes | 92.0 % |
+| `SAN2N.JPG` | 10,543 bytes | 93.1 % |
+| `BEATE.JPG` | 8,304 bytes | 91.7 % |
+| 34 smaller pages and pictures | 123 to 9,511 bytes | 2.4 to 98.8 % |
 
-The last of the four lines is the weak spot: the conversion also mixed it with
-the frame before, so about 13 % of its bits are read wrongly (below 0.02 % in the
-other three). Because each block is sent twice at different positions, the
-other copy usually fills in. The model was trained on this same recording; these
-error rates come from frames that were kept out of the training.
+There is no `.VDB` in this broadcast: the magazine is now a set of HTML pages for
+Netscape Navigator or Internet Explorer, so `extract_vdb.py` is not needed.
 
-From this `.VDB`, `extract_vdb.py` restores 36 pages, 49 texts, 14 pictures, a
-document, a sound and a piece of music. Only 65 of about 27,500 characters in
-the texts are missing, and at least 96 % of the pixels of every picture could be
-read. The `.EXE` is a compressed archive, so even its few wrong bytes will
-probably keep it from unpacking.
+For some files, the block with the name and size was lost. They begin behind the
+end of the file before, and their type is recognised from the content. The links
+in the pages complete three names of which a part was received (`DROEGE.GIF`,
+`BLINKG.GIF`, `INFO03.HTM`). If nothing of the name was received, a file is called
+`unnamed-` and the number of the block. The order of the files tells what some of
+them are: `unnamed-77.GIF`, for example, comes just before `BILD_4ON.GIF`, so it is
+`BILD_4OF.GIF`. The corrections file mentioned below gives them these names.
+
+Of the bytes received twice, 1.3 % disagree (in 241 of 2,873 blocks). The texts of
+the pages read well, with gaps where nothing was received; in a few places a piece
+of text is repeated or left out without a gap. The program is compressed, so it
+can only be read up to its first gap: of the ten files packed into `SOFTR03.EXE`
+(GoldWave 3.22), only `FILE_ID.DIZ` comes out complete.
+
+The corrections for this broadcast are included
+([known_fixes/cc-report-160.json](known_fixes/cc-report-160.json)). They restore the
+links and tags of the pages and the names of seven more files. A word was only
+added if it is clear and fits the gap to the character; it stands in `[brackets]`.
+Open `START.HTM` to read the magazine. 23 links in `INFO05.HTM` lead to pages on the
+author's own disk that were not received.
+
+All four JPEG pictures can be recognised: the studio (`SAN2N.JPG`), two portraits
+(`BEATE.JPG`, `BAU1A.JPG`) and a screenshot of GoldWave (`unnamed-700.JPG`), with
+some damaged or shifted strips. Of the GIF pictures, a portrait (`DROEGE.GIF`), a
+globe (`WELT2.GIF`), a small drawing (`ANGEBOTE.GIF`) and several buttons can be
+recognised, and `LOGO2.GIF` in outlines. `LOGO1.GIF`, `PLAN.GIF` and the other
+buttons cannot be read.
 
 ## Known limitations
 
@@ -492,13 +536,17 @@ probably keep it from unpacking.
   frames are missing between two of them, but not always which ones. Some bytes
   are then written 40 positions too early, although they count as received. In one
   picture that was sent in two versions, this affects about 0.5 % of the bytes.
+- With one field per frame, a few frames still end up in the wrong place. In
+  the 1997 recording, five block headers turn up inside the recovered files.
+- `repair_pictures.py` often cannot read larger GIF pictures with several gaps.
+  It handles baseline JPEG only, without restart markers.
 - `extract_vdb.py` has been tested with three real databases (October 1994,
   March and June 1995). Programme entries, monochrome pictures on pages and
   older picture formats are only supported as far as the format description
   goes.
 - `main.py` has only been tested with synthetic signals so far, because no
   complete real recording was available. `selftest.py` covers `tune.py` only
-  for recordings with blended lines.
+  for recordings with blended lines and with one field per frame.
 
 ## Files
 
@@ -508,7 +556,7 @@ probably keep it from unpacking.
   (`Work_VideoDat`, `Blockaustausch`, `DecodeBlockz`, …); a faithful port.
 - `main.py`: CLI, ffmpeg frame reader, dual output.
 - `recover.py`: gap-aware decoder for deinterlaced, frame-converted and scaled
-  captures.
+  captures, and for captures with one field per frame.
 - `estimate.py`: reads the faint second field, or all four blended lines, for
   `recover.py --estimate`.
 - `models/`: trained models for `estimate.py`.
@@ -523,9 +571,14 @@ probably keep it from unpacking.
 - `words/`: German word lists in the spelling before and after the reform of
   1996, from the Debian packages `wogerman` and `wngerman`; see
   [words/README.md](words/README.md).
+- `repair_pages.py`: makes HTML pages with gaps readable, for `recover.py`.
+- `known_fixes/`: corrections made by hand for certain broadcasts, for
+  `repair_pages.py`.
+- `repair_pictures.py`: makes GIF and JPEG pictures with gaps visible, with
+  `damaged_gif.py` and `damaged_jpeg.py`.
 - `tune.py`: analyses a capture and suggests the tool and its settings.
-- `selftest.py`: tests `main.py`, `recover.py`, `tune.py`, `extract_vdb.py` and
-  `spelling.py` with generated signals and files.
+- `selftest.py`: tests `main.py`, `recover.py`, `tune.py`, `extract_vdb.py`,
+  `spelling.py`, `repair_pages.py` and `repair_pictures.py` with generated signals and files.
 
 ## Provenance
 

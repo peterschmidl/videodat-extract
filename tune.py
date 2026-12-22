@@ -16,15 +16,20 @@ Analyses a capture and suggests which tool to run, with all settings.
      -> recover.py --estimate --model
   5. if neighbouring data lines are blended, try the models that can separate
      them and count correct checksums -> recover.py --estimate --model
+  6. if each frame shows only one field, the two kinds in turn and with the
+     lines at different heights, find the rows of each and which is sent
+     first -> recover.py --second-field
 
 Example:
     python tune.py capture.mkv
+    python tune.py capture.mkv --start 1:30
     python tune.py dump.gray --raw-input --width 2048 --height 32
 """
 import argparse
 import collections
 import itertools
 import os
+import re
 import shlex
 import sys
 
@@ -40,6 +45,16 @@ BITS = 100                      # 10 bytes of 10 bits per line
 
 
 MIN_FIT = 0.85                  # as estimate.MIN_FIT, which needs numpy
+
+
+def parse_time(text):
+    """'90', '1:30' or '0:01:30' -> seconds."""
+    found = re.fullmatch(r"(?:(?:(\d+):)?(\d+):)?(\d+(?:\.\d+)?)", text)
+    if not found:
+        raise argparse.ArgumentTypeError(
+            f"not a time: {text} (use seconds, M:SS or H:MM:SS)")
+    hours, minutes, seconds = found.groups()
+    return int(hours or 0) * 3600 + int(minutes or 0) * 60 + float(seconds)
 
 
 def quote(path):
@@ -140,18 +155,23 @@ def refine(lines, bw, phase):
             sum(t[2] for t in good) / len(good))
 
 
+def agreement(a, b):
+    """Share of equal bytes in two rows (slice_row() results per frame)."""
+    same = total = 0
+    for x, y in zip(a, b):
+        if x and y:
+            total += 10
+            same += sum(v == w for v, w in zip(x[0], y[0]))
+    return same / total if total else 0
+
+
 def group_rows(decoded):
     """Group neighbouring rows that show the same broadcast line.
 
     decoded: {row: [slice_row() result per frame]}; returns the clearest row
     of each group."""
     def agree(r1, r2):
-        same = total = 0
-        for a, b in zip(decoded[r1], decoded[r2]):
-            if a and b:
-                total += 10
-                same += sum(x == y for x, y in zip(a[0], b[0]))
-        return same / total if total else 0
+        return agreement(decoded[r1], decoded[r2])
 
     groups = []
     for row in sorted(decoded):
@@ -234,7 +254,115 @@ def analyse(frames, width, top_rows):
     return {"bit_width": bw, "phase": phase, "rows": rows,
             "data_rows": sorted(decoded), "order": order,
             "good": good, "total": total,
-            "complete": good >= 2 and good >= 0.5 * total}
+            "complete": good >= 2 and good >= 0.5 * total,
+            "fields": field_layout(decoded)}
+
+
+def field_layout(decoded):
+    """The data lines of the two kinds of frames, upper first, if each frame
+    shows only one field: [(row, row), (row, row)]; otherwise None.
+
+    Such a video shows the two fields in turn, and the lines of one lie lower
+    in the picture than those of the other. So the frames fall into two
+    groups by how clearly each row reads, and the group changes from frame to
+    frame, apart from repeated frames."""
+    rows = sorted(decoded)
+    seen = [f for f in range(len(decoded[rows[0]]))
+            if any(decoded[r][f] for r in rows)]
+    if len(rows) < 3 or len(seen) < 20:
+        return None
+    profile = {f: [decoded[r][f][1] if decoded[r][f] else 0 for r in rows]
+               for f in seen}
+
+    def mean(values):
+        return sum(values) / len(values)
+
+    # two groups (2-means), starting from the row that varies most
+    spread = [mean([(p[k] - mean([q[k] for q in profile.values()])) ** 2
+                    for p in profile.values()]) for k in range(len(rows))]
+    k = spread.index(max(spread))
+    middle = mean([p[k] for p in profile.values()])
+    group = {f: p[k] > middle for f, p in profile.items()}
+    for _ in range(20):
+        members = [[p for f, p in profile.items() if group[f] == g]
+                   for g in (False, True)]
+        if not all(members):
+            return None
+        centres = [[mean(col) for col in zip(*m)] for m in members]
+        new = {f: sum((a - b) ** 2 for a, b in zip(p, centres[1]))
+               < sum((a - b) ** 2 for a, b in zip(p, centres[0]))
+               for f, p in profile.items()}
+        if new == group:
+            break
+        group = new
+    turns, before, last = [], None, None
+    for f in seen:
+        now = tuple(decoded[r][f] and decoded[r][f][0] for r in rows)
+        if now == before:
+            continue            # a repeated frame
+        if last is not None:
+            turns.append(group[f] != last)
+        before, last = now, group[f]
+    share = sum(group.values()) / len(group)
+    if not turns or mean(turns) < 0.8 or not 0.3 <= share <= 0.7:
+        return None
+    layout = []
+    for g in (False, True):
+        mine = [f for f in seen if group[f] == g]
+        part = {r: [decoded[r][f] for f in mine] for r in rows}
+        part = {r: v for r, v in part.items()
+                if sum(x is not None for x in v) >= 0.6 * len(mine)}
+        if not part:
+            return None
+
+        # The rows between the two lines show both blended, so rows are not
+        # grouped here: the clearest row, then the clearest other line.
+        ranked = sorted(part, key=lambda r: -mean([x[1] if x else 0
+                                                   for x in part[r]]))
+        other = [r for r in ranked[1:]
+                 if agreement(part[ranked[0]], part[r]) < SAME_LINE]
+        if not other:
+            return None
+        layout.append(tuple(sorted((ranked[0], other[0]))))
+    if layout[0] == layout[1]:
+        return None
+    return sorted(layout)
+
+
+def field_order(frames, width, layout, bw, phase, fps):
+    """Which field of a frame is sent first: [(share of the bytes received
+    twice that disagree, index into layout)], the better order first.
+
+    The fields of one broadcast frame follow each other without a gap; put
+    together the wrong way round, the copies of the blocks disagree."""
+    grid = recover.bit_grid(phase, bw)
+    fields = [[{r: 1} for r in rows] for rows in layout]
+    shown = []
+    for fr in frames:
+        best = None, None, 0
+        for which, lines in enumerate(fields):
+            got = [recover.slice_mix(fr, width, mix, grid) for mix in lines]
+            clarity = sum(c for _, c in got)
+            if clarity > best[2]:
+                best = which, [v for values, _ in got
+                               for v in values or [None] * 10], clarity
+        shown.append(best[:2])
+    out = []
+    for first in (0, 1):
+        turned = [(None if w is None else w ^ first, v) for w, v in shown]
+        pairs, start = recover.pair_fields(turned)
+        if len(pairs) < 100:
+            return None
+        recover.DATA_ADR = recover.detect_adr(pairs)
+        tl = recover.Timeline(pairs)
+        tl.base = recover.field_slots(start, fps)
+        asm = recover.Assembler(tl, collections.Counter())
+        stats = collections.Counter()
+        recover.finish(recover.merge(asm.bodies(asm.run())), stats)
+        if stats["overlap"] < 1000:
+            return None
+        out.append((stats["conflicts"] / stats["overlap"], first))
+    return sorted(out)
 
 
 def assemble(frames, width, rows, bw, phase):
@@ -397,7 +525,12 @@ def main(argv=None):
     ap.add_argument("--height", type=int)
     ap.add_argument("--raw-input", action="store_true",
                     help="input is a raw gray8 stream, not a container")
-    ap.add_argument("--max-frames", type=int, default=600)
+    ap.add_argument("--start", type=parse_time, default=0, metavar="TIME",
+                    help="where to begin, in seconds or as M:SS or H:MM:SS, if "
+                         "the data signal starts late (raw input: at 25 "
+                         "frames per second)")
+    ap.add_argument("--max-frames", type=int, default=600,
+                    help="how many frames to analyse (default: 600)")
     ap.add_argument("--top-rows", type=int, default=40,
                     help="how many rows from the top to search (default: 40)")
     args = ap.parse_args(argv)
@@ -416,32 +549,67 @@ def main(argv=None):
         ap.error("--width/--height required for --raw-input")
 
     top_rows = min(args.top_rows, height)
-    source = iter_frames(args.input, width, height, args.raw_input)
+    source = iter_frames(args.input, width, height, args.raw_input, args.start)
     frames = [fr[:top_rows * width]
               for fr in itertools.islice(source, args.max_frames)]
     if not frames:
-        ap.error("no frames read")
-    print(f"analysed     : {len(frames)} frames, {width}x{height}")
+        ap.error("no frames read" + (
+            ": is --start after the end of the recording?" if args.start
+            else ""))
+    print(f"analysed     : {len(frames)} frames, {width}x{height}"
+          + (f", from {args.start:g} s" if args.start else ""))
 
     res = analyse(frames, width, top_rows)
     if res is None:
         print("No VideoDat signal found. The data lines may have been cropped "
-              "out,\nor the recording starts without them (try a larger "
-              "--max-frames).")
+              "out,\nor there are none at this point of the recording (try "
+              "--start, e.g. --start 1:30).")
         return 1
 
     rows = res["rows"]
     print(f"bit grid     : {res['bit_width']} px per bit, "
           f"phase {res['phase']} px")
     print(f"data rows    : {', '.join(map(str, res['data_rows']))}")
-    print(f"data lines   : {len(rows)} different, clearest in "
-          f"row{'s' if len(rows) > 1 else ''} {', '.join(map(str, rows))}")
-    print(f"block check  : {res['good']} of {res['total']} complete blocks "
-          "have a correct checksum")
 
     python = os.path.splitext(os.path.basename(sys.executable))[0] or "python"
     quoted = shlex.quote(args.input) if os.name != "nt" else f'"{args.input}"'
     geometry = f"--bit-width {res['bit_width']} --phase {res['phase']}"
+
+    if res["fields"]:
+        layout = res["fields"]
+        lines = [",".join(map(str, rows)) for rows in layout]
+        print(f"fields       : one per frame, in turn; data lines in rows "
+              f"{lines[0]} and in rows {lines[1]}")
+        if args.raw_input:
+            print("\nEach frame shows only one field. recover.py can put them "
+                  "together again, but it\nneeds a video file instead of a "
+                  "raw stream.")
+            return 1
+        # enough blocks to tell the order of the fields
+        frames += [fr[:top_rows * width] for fr in
+                   itertools.islice(source, max(0, 3000 - len(frames)))]
+        order = field_order(frames, width, layout, res["bit_width"],
+                            res["phase"], recover.probe_fps(args.input))
+        first = order[0][1] if order else 0
+        if order:
+            print(f"field order  : rows {lines[first]} first; the copies of "
+                  f"the blocks disagree in {100 * order[0][0]:.1f}%\n"
+                  f"               of the bytes received twice, the other "
+                  f"way round in {100 * order[1][0]:.1f}%")
+        else:
+            print(f"field order  : too few blocks to tell; rows {lines[0]} "
+                  "taken as the first")
+        print("\nEach frame shows only one field (the video was converted to "
+              "50 frames per second):\nuse recover.py, which puts the fields "
+              "of each frame together again")
+        print(f"\n  {python} recover.py {quoted} --lines {lines[first]} "
+              f"--second-field {lines[1 - first]} {geometry} -o out")
+        return 0
+
+    print(f"data lines   : {len(rows)} different, clearest in "
+          f"row{'s' if len(rows) > 1 else ''} {', '.join(map(str, rows))}")
+    print(f"block check  : {res['good']} of {res['total']} complete blocks "
+          "have a correct checksum")
 
     if res["complete"]:
         raw = (f" --raw-input --width {width} --height {height}"

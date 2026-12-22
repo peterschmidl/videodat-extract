@@ -38,8 +38,19 @@ Some captures still hold both fields, but blended together because the picture
 was scaled to 480 rows. With --estimate and a model made for them, all four data
 lines of each frame are read; --lines is not used then.
 
+Other captures were converted to 50 frames per second so that each frame shows
+only one field, the two kinds in turn and at different heights. --lines then
+gives the data lines of the field sent first, --second-field those of the
+other. Each pair makes a complete frame again, but the capture lost whole
+frames. The frames between two headers are therefore placed so that both copies
+of each block agree and that each frame lies where the video shows it: the
+conversion keeps the time, give or take a field. A frame whose place stays
+uncertain is left out. Fields without their partner are added last.
+
     python recover.py capture.mp4 -o out
     python recover.py capture.mp4 -o out --estimate
+    python recover.py WDR_4_97.mp4 -o out --lines 2,5 --second-field 4,7 \\
+        --bit-width 9.0 --phase 46.6
     python recover.py WDR_1999.mp4 -o out --bit-width 6.0 --phase 35.5 \\
         --lines "0*0.3+1,2+3*0.8-1*0.15"
     python recover.py WDR_6_95.mp4 -o out --bit-width 6.155 --phase 22.4 \\
@@ -47,8 +58,10 @@ lines of each frame are read; --lines is not used then.
 """
 
 import argparse
+import bisect
 import collections
 import itertools
+import math
 import os
 import re
 import struct
@@ -56,6 +69,7 @@ import subprocess
 import sys
 import wave
 
+import repair_pages
 from main import probe_dimensions, require_ffmpeg
 
 FRAME_BYTES = 40                # 2 fields x 2 lines x 10 bytes
@@ -116,42 +130,126 @@ def check_grid(width, phase, bit_width):
         sys.exit("bit grid is wider than the picture: check --phase/--bit-width")
 
 
+def bit_grid(phase, bit_width):
+    cells = [phase + i * bit_width for i in range(100)]
+    return [(int(x), x - int(x)) for x in cells]
+
+
+def slice_mix(buf, width, mix, grid):
+    """The 10 bytes of a data line and how clearly they were read (0 to 0.5),
+    or (None, 0) if the line is bad.
+
+    The line is a weighted mix of image rows: vertical scaling spreads a
+    broadcast line over neighbouring rows, and the mix undoes that."""
+    line = None
+    for r, w in mix.items():
+        row = buf[r * width:(r + 1) * width]
+        if line is None:
+            line = row if w == 1 else [w * v for v in row]
+        else:
+            line = [a + w * v for a, v in zip(line, row)]
+    lo, hi = min(line), max(line)
+    if hi - lo < 90:
+        return None, 0
+    mid = (lo + hi) / 2
+    s = [line[k] * (1 - q) + line[k + 1] * q - mid for k, q in grid]
+    if min(s[0::10]) < 0 or max(s[9::10]) >= 0:     # start high, stop low
+        return None, 0
+    return ([sum((s[b + 1 + i] < 0) << i for i in range(8))
+             for b in range(0, 100, 10)],
+            min(abs(v) for v in s) / (hi - lo))
+
+
 def read_lines(path, width, mixes, phase, bit_width, tap=None, tap_rows=8):
     """Yield per frame a list of 20 byte values (None where a line is bad).
 
-    Each data line is a weighted mix of image rows: vertical scaling spreads a
-    broadcast line over neighbouring rows, and the mix undoes that.
     tap: is called with the top rows of each frame (at least tap_rows)."""
     nrows = max(max(m) for m in mixes) + 1
     if tap:
         nrows = max(nrows, tap_rows)
     check_grid(width, phase, bit_width)
-    cells = [phase + i * bit_width for i in range(100)]
-    grid = [(int(x), x - int(x)) for x in cells]
+    grid = bit_grid(phase, bit_width)
     for buf in read_rows(path, width, nrows):
         if tap:
             tap(buf)
         frame = []
         for mix in mixes:
-            line = None
-            for r, w in mix.items():
-                row = buf[r * width:(r + 1) * width]
-                if line is None:
-                    line = row if w == 1 else [w * v for v in row]
-                else:
-                    line = [a + w * v for a, v in zip(line, row)]
-            lo, hi = min(line), max(line)
-            if hi - lo < 90:
-                frame += [None] * 10
-                continue
-            mid = (lo + hi) / 2
-            s = [line[k] * (1 - q) + line[k + 1] * q >= mid for k, q in grid]
-            if not all(s[0::10]) or any(s[9::10]):  # start high, stop low
-                frame += [None] * 10
-                continue
-            frame += [sum((not s[b + 1 + i]) << i for i in range(8))
-                      for b in range(0, 100, 10)]
+            frame += slice_mix(buf, width, mix, grid)[0] or [None] * 10
         yield frame
+
+
+def read_fields(path, width, fields, phase, bit_width):
+    """For a video that shows one field per frame: yield per frame which field
+    it shows (0 for the one sent first, 1, or None without data) and its 20
+    bytes. fields: the two data lines of each field, as mixes of rows."""
+    nrows = max(r for lines in fields for mix in lines for r in mix) + 1
+    check_grid(width, phase, bit_width)
+    grid = bit_grid(phase, bit_width)
+    for buf in read_rows(path, width, nrows):
+        best = None, None, 0
+        # the rows of the other field show the lines blurred or blended
+        for which, lines in enumerate(fields):
+            got = [slice_mix(buf, width, mix, grid) for mix in lines]
+            clarity = sum(c for _, c in got)
+            if clarity > best[2]:
+                best = which, [v for values, _ in got
+                               for v in values or [None] * 10], clarity
+        yield best[:2]
+
+
+def pair_fields(fields):
+    """Put the two fields of each broadcast frame together again.
+
+    Returns the frames, 40 bytes each, and for each the video frame in which
+    it begins. A field that repeats the one before it was only added to fill
+    the time of lost ones. A field without its partner is left out, as its
+    place is too uncertain."""
+    frames, start = [], []
+    before = first = None
+    for n, (which, values) in enumerate(fields):
+        if which is None or (which, values) == before:
+            continue
+        before = which, values
+        if which == 0:
+            first = n, values
+        elif first and n - first[0] <= 2:
+            frames.append(first[1] + values)
+            start.append(first[0])
+            first = None
+        else:
+            first = None
+    return frames, start
+
+
+def lone_fields(fields):
+    """The fields that pair_fields() leaves out, as [(video frame in which the
+    broadcast frame would begin, 40 bytes, half of them None)]."""
+    out, none = [], [None] * (FRAME_BYTES // 2)
+    before = first = None
+    for n, (which, values) in enumerate(fields):
+        if which is None or (which, values) == before:
+            continue
+        before = which, values
+        if which == 1 and first and n - first[0] <= 2:
+            first = None
+            continue
+        if first:
+            out.append((first[0], first[1] + none))
+        first = (n, values) if which == 0 else None
+        if which == 1:
+            out.append((n - 1, none + values))
+    if first:
+        out.append((first[0], first[1] + none))
+    return out
+
+
+def field_slots(start, fps):
+    """First guess of each frame's place: the time at which it is shown."""
+    slots, last = [], -1
+    for n in start:
+        last = max(last + 1, math.ceil(n * 25 / fps))
+        slots.append(last)
+    return slots
 
 
 def detect_adr(frames):
@@ -553,12 +651,7 @@ class Assembler:
                         if lo < hi:
                             twins[t].append((lo, hi, p2 - p))
 
-        heads = {}              # stream position -> byte of a block header
-        for pos, num, sys_byte, _ in blocks:
-            for i, v in enumerate((0x56, 0xAE, DATA_ADR,
-                                   0x80 | (num + 1) // 4 % 8 << 4
-                                   | sys_byte & 15, num & 255)):
-                heads[pos + i] = v
+        heads = header_bytes(blocks)
 
         def score(f, t):
             total, row = 0, self.tl.frames[f]
@@ -625,6 +718,426 @@ class Assembler:
                 yield num, sys_byte, body, where
             else:               # a stuffed byte fell into a gap: unknown place
                 self.stats["unstuffable"] += 1
+
+
+def header_bytes(blocks):
+    """Stream position -> byte of a block header, for numbered blocks."""
+    heads = {}
+    for pos, num, sys_byte, _ in blocks:
+        for i, v in enumerate((0x56, 0xAE, DATA_ADR,
+                               0x80 | (num + 1) // 4 % 8 << 4
+                               | sys_byte & 15, num & 255)):
+            heads[pos + i] = v
+    return heads
+
+
+# -------------------------------------------- frames lost between two headers
+
+MATCH, MISMATCH = 3, -5         # score of a byte that agrees with its copy
+TOP_ORDERS = 20                 # arrangements of a gap tried with the other
+DOUBT = 0.015                   # a frame is left out if the arrangements that
+                                # place it elsewhere have this share
+MAX_HOLES = 40                  # gaps with more lost frames are left as placed
+
+
+class CopyMap:
+    """Where the other copy of each byte lies."""
+
+    def __init__(self, blocks):
+        copies = collections.defaultdict(list)
+        for pos, num, _, size in blocks:
+            copies[num].append((pos, size))
+        self.spans = sorted(
+            (pos, pos + size, other - pos)
+            for group in copies.values() for pos, size in group
+            for other in [next((p for p, s in group if p != pos and s == size),
+                               None)] if other is not None)
+        self.starts = [s[0] for s in self.spans]
+        self.cache = {}
+
+    def at(self, t):
+        """For each byte of frame place t: the distance to its copy, or None."""
+        found = self.cache.get(t)
+        if found is None:
+            lo, found = t * FRAME_BYTES, [None] * FRAME_BYTES
+            k = bisect.bisect_left(self.starts, lo + FRAME_BYTES) - 1
+            while k >= 0 and self.spans[k][0] > lo - 600:
+                start, end, shift = self.spans[k]
+                for pos in range(max(start, lo), min(end, lo + FRAME_BYTES)):
+                    found[pos - lo] = shift
+                k -= 1
+            self.cache[t] = found
+        return found
+
+
+class Timing:
+    """How likely the next frame lies so many places further.
+
+    A converter to 50 fps keeps the time: it shows a frame when it is due, and
+    repeats the last field where one is missing. So the time at which a frame
+    is shown tells its place, up to an offset that drifts slowly, and the
+    pauses before and after it tell most of the rest. How they do that depends
+    on the converter; it is learned from the frames placed with certainty."""
+
+    STEPS = 5                   # longer steps count as this one
+    PRIOR = 0.66, 0.3, 0.02, 0.01, 0.01
+    WEIGHT = 4                  # of the coarser table, in observations
+    REACH = 5                   # half frames that a place may lie off its time
+
+    def __init__(self, times):
+        self.times = times      # when the video shows each frame, in frames
+        self.pause = [min(5, round(2 * (b - a)))
+                      for a, b in zip(times, times[1:])] + [2]
+        self.table = None
+
+    def center(self, placed):
+        """Offset between place and time around each frame, from the frames
+        placed with certainty: [(frame, place)] in order."""
+        frames = [f for f, _ in placed]
+        offsets = [t - self.times[f] for f, t in placed]
+        self.offset = []
+        for f in range(len(self.times)):
+            k = bisect.bisect_left(frames, f)
+            near = sorted(offsets[max(0, k - 10):k + 10])
+            near = [v for v in near if abs(v - near[len(near) // 2]) <= 1.5]
+            self.offset.append(sum(near) / len(near))
+
+    def error(self, f, t):
+        """How far place t lies off the time of frame f, in half frames."""
+        return 2 * (t - self.times[f] - self.offset[f])
+
+    def keys(self, f, t):
+        """What the step after frame f depends on, from coarse to fine."""
+        off = max(-6, min(6, round(self.error(f, t))))
+        a, b, c, d = (self.pause[k] if 0 <= k < len(self.pause) else 0
+                      for k in range(f - 1, f + 3))
+        return (off, b), (off, a, b, c), (off, a, b, c, d)
+
+    def learn(self, slot, sure):
+        self.table, self.known = {}, {}
+        for f, (t, u) in enumerate(zip(slot, slot[1:])):
+            if t is not None and u is not None and u > t \
+                    and sure[f] and sure[f + 1]:
+                for key in self.keys(f, t):
+                    row = self.table.setdefault(key, [0] * self.STEPS)
+                    row[min(u - t, self.STEPS) - 1] += 1
+
+    def cost(self, f, t, g, u):
+        """Log probability that frame g, the next one, lies at u if frame f
+        lies at t."""
+        if u <= t:
+            return -math.inf
+        if self.table is None or g != f + 1:
+            return -1.2 * max(0, abs(self.error(g, u)) - 0.7) - 0.7
+        keys = self.keys(f, t)
+        row = self.known.get(keys)
+        if row is None:
+            row = self.PRIOR
+            for key in keys:
+                seen = self.table.get(key)
+                if seen:
+                    row = [(n + self.WEIGHT * v) / (sum(seen) + self.WEIGHT)
+                           for n, v in zip(seen, row)]
+            row = self.known[keys] = [math.log(max(v, 1e-4)) for v in row]
+        extra = max(0, u - t - self.STEPS)
+        return row[min(u - t, self.STEPS) - 1] - extra
+
+
+class Gap:
+    """The frames between two headers and the free places between these."""
+
+    def __init__(self, first, last, inner, slot):
+        self.first, self.last, self.inner = first, last, inner
+        self.lo, self.hi = slot[first], slot[last]
+
+    def places(self, k):
+        """The places that the k-th frame of the gap can take."""
+        return range(self.lo + 1 + k, self.hi - len(self.inner) + k + 1)
+
+
+class Rearranger:
+    """Places the frames between two headers anew, for complete frames of
+    which whole ones were lost (a video with one field per frame).
+
+    The distance between two headers tells how many frames are missing, not
+    where. The time at which the video shows a frame does (see Timing), and
+    each block is sent twice, so the frames of one copy have to agree with
+    those of the other. When both copies are misplaced, moving one of them
+    alone does not help, so the gaps that hold the two copies of the same
+    bytes are arranged together. A frame whose place stays uncertain is left
+    out: a gap in a file is better than wrong bytes."""
+
+    def __init__(self, asm, times):
+        self.asm, self.frames = asm, asm.tl.frames
+        self.timing = Timing(times)
+        self.doubt = set()
+
+    def run(self, passes=3):
+        """Returns how many frames were left out."""
+        slot = self.asm.slot
+        heads = {x[0] for x in self.asm.tl.anchors}
+        if not any(slot[f] is not None for f in heads):
+            return 0
+        for n in range(passes):
+            sure = [t is not None and (f not in self.doubt if n else f in heads)
+                    for f, t in enumerate(slot)]
+            self.timing.center([(f, t) for f, t in enumerate(slot) if sure[f]])
+            if n:
+                self.timing.learn(slot, sure)
+            self.arrange(final=n == passes - 1)
+        return len(self.doubt)
+
+    def arrange(self, final):
+        asm, slot = self.asm, self.asm.slot
+        blocks = asm.number(asm.cut())
+        self.copy, self.heads = CopyMap(blocks), header_bytes(blocks)
+        self.twin_cache = {}
+        # A frame with a header fixes where the blocks lie. If the assembler
+        # found no place for it, it stays without one.
+        heads = {x[0] for x in asm.tl.anchors}
+        held = sorted(f for f in heads if slot[f] is not None)
+        gaps, self.owner = [], {}
+        for first, last in zip(held, held[1:]):
+            inner = [f for f in range(first + 1, last)
+                     if not asm.tl.repeat[f] and f not in heads]
+            gap = Gap(first, last, inner, slot)
+            if inner and 0 <= gap.hi - gap.lo - 1 - len(inner) <= MAX_HOLES:
+                gaps.append(gap)
+                for t in range(gap.lo + 1, gap.hi):
+                    self.owner[t] = gap
+        self.doubt = set()
+        for last_round in (False, True):
+            for gap in gaps:
+                for other in self.partners(gap) or [None]:
+                    found = self.solve(gap, other)
+                    if not found:
+                        continue
+                    best = max(found, key=lambda v: v[0])
+                    if last_round:
+                        self.doubt |= self.doubtful(gap, other, found, best)
+                    self.put(gap, best[1])
+                    if other:
+                        self.put(other, best[2])
+        if final:
+            for f in self.doubt:
+                if slot[f] is not None and asm.at.get(slot[f]) == f:
+                    del asm.at[slot[f]]
+                slot[f] = None
+
+    def put(self, gap, order):
+        at, slot = self.asm.at, self.asm.slot
+        for f in gap.inner:
+            if slot[f] is not None and at.get(slot[f]) == f:
+                del at[slot[f]]
+        for f, t in zip(gap.inner, order):
+            if at.get(t) is not None:
+                slot[at[t]] = None
+            slot[f], at[t] = t, f
+
+    def twins(self, t):
+        """The places that hold the other copy of the bytes of place t."""
+        found = self.twin_cache.get(t)
+        if found is None:
+            found = {(t * FRAME_BYTES + i + d) // FRAME_BYTES
+                     for i, d in enumerate(self.copy.at(t)) if d is not None}
+            self.twin_cache[t] = found
+        return found
+
+    def partners(self, gap):
+        """The gaps that hold the other copy of the bytes of this gap."""
+        found = []
+        for t in range(gap.lo + 1, gap.hi):
+            for u in self.twins(t):
+                other = self.owner.get(u)
+                if other is not None and other is not gap \
+                        and other not in found:
+                    found.append(other)
+        return found
+
+    def fit(self, f, t, skip):
+        """How well frame f fits place t: the header bytes there, and the
+        other copy, unless that lies in one of the frames being arranged."""
+        total, frames, at = 0, self.frames, self.asm.at
+        shifts = self.copy.at(t)
+        for i, v in enumerate(frames[f]):
+            if v is None:
+                continue
+            pos = t * FRAME_BYTES + i
+            want = self.heads.get(pos)
+            if want is not None:
+                total += MATCH if v == want else MISMATCH
+            if shifts[i] is None:
+                continue
+            g = at.get((pos + shifts[i]) // FRAME_BYTES)
+            if g is not None and g not in skip:
+                w = frames[g][(pos + shifts[i]) % FRAME_BYTES]
+                if w is not None:
+                    total += MATCH if v == w else MISMATCH
+        return total
+
+    def agree(self, f, t, g, u):
+        """How well frame f at place t agrees with frame g at place u."""
+        total, other = 0, self.frames[g]
+        for i, (v, d) in enumerate(zip(self.frames[f], self.copy.at(t))):
+            if v is None or d is None:
+                continue
+            pos = t * FRAME_BYTES + i + d
+            if pos // FRAME_BYTES == u and other[pos % FRAME_BYTES] is not None:
+                total += MATCH if v == other[pos % FRAME_BYTES] else MISMATCH
+        return total
+
+    def ranked(self, gap, skip):
+        """The best arrangements of a gap against the frames outside skip,
+        [(score, order)], found frame by frame: for each place of a frame,
+        the best ways to get there are kept."""
+        inner, step = gap.inner, self.timing.cost
+        # the places that fit the time, unless that leaves no way through
+        places = [[t for t in gap.places(k)
+                   if abs(self.timing.error(f, t)) <= Timing.REACH]
+                  for k, f in enumerate(inner)]
+        last = gap.lo
+        for row in places:
+            last = min((t for t in row if t > last), default=gap.hi)
+        if last >= gap.hi:
+            places = [list(gap.places(k)) for k in range(len(inner))]
+
+        # per frame and place: [(score, index of the place before, rank)]
+        paths, before = [], [[(0, None, None)]]
+        f0, places0 = gap.first, [gap.lo]
+        for k, f in enumerate(inner):
+            row = []
+            for t in places[k]:
+                fit = self.fit(f, t, skip)
+                ways = [(s + step(f0, t0, f, t) + fit, i, r)
+                        for i, t0 in enumerate(places0) if t0 < t
+                        for r, (s, _, _) in enumerate(before[i])]
+                ways.sort(key=lambda v: -v[0])
+                row.append(ways[:TOP_ORDERS])
+            paths.append(row)
+            before, f0, places0 = row, f, places[k]
+        ends = [(s + step(f0, t, gap.last, gap.hi), j, r)
+                for j, t in enumerate(places0)
+                for r, (s, _, _) in enumerate(before[j])]
+        ends.sort(key=lambda v: -v[0])
+        out = []
+        for score, j, r in ends[:TOP_ORDERS]:
+            order = [0] * len(inner)
+            for k in range(len(inner) - 1, -1, -1):
+                order[k] = places[k][j]
+                _, j, r = paths[k][j][r]
+            out.append((score, tuple(order)))
+        return out
+
+    def solve(self, gap, other):
+        """Arrangements of a gap together with the gap that holds the other
+        copy: [(score, order, order of the other gap)]."""
+        skip = set(gap.inner) | set(other.inner if other else ())
+        mine = self.ranked(gap, skip)
+        if other is None:
+            return [(score, order, None) for score, order in mine]
+        theirs, both, found = self.ranked(other, skip), {}, []
+        for score, order in mine:
+            for score2, order2 in theirs:
+                where, total = dict(zip(order2, other.inner)), score + score2
+                for f, t in zip(gap.inner, order):
+                    for u in self.twins(t):
+                        g = where.get(u)
+                        if g is not None:
+                            if (f, t, g, u) not in both:
+                                both[f, t, g, u] = self.agree(f, t, g, u)
+                            total += 2 * both[f, t, g, u]  # seen from both
+                found.append((total, order, order2))
+        return found
+
+    @staticmethod
+    def doubtful(gap, other, found, best):
+        """Frames that likely enough lie elsewhere than in the best one."""
+        total, elsewhere = 0, collections.Counter()
+        for score, order, order2 in found:
+            weight = math.exp(max(-60, score - best[0]))
+            total += weight
+            moved = [f for f, t, u in zip(gap.inner, order, best[1]) if t != u]
+            if other:
+                moved += [f for f, t, u in zip(other.inner, order2, best[2])
+                          if t != u]
+            for f in moved:
+                elsewhere[f] += weight
+        return {f for f, w in elsewhere.items() if w > DOUBT * total}
+
+
+SURE_MARGIN = 5                 # by which the best place beats the second
+
+
+def add_frames(asm, times, rest, rounds=3):
+    """Put frames that were left out, and fields without a partner, into the
+    places that are still free: [(time, 40 bytes)]. Returns how many found one.
+
+    Their neighbours are placed now, so few places are left for each. The time
+    and the other copy of the block have to single one out."""
+    tl, slot, at = asm.tl, asm.slot, asm.at
+    blocks = asm.number(asm.cut())
+    copy, heads = CopyMap(blocks), header_bytes(blocks)
+    placed = sorted((times[f], t) for f, t in enumerate(slot) if t is not None)
+    if not placed:
+        return 0
+    when, offsets = [p[0] for p in placed], [t - s for s, t in placed]
+
+    def off(time):              # offset between place and time around it
+        k = bisect.bisect_left(when, time)
+        near = sorted(offsets[max(0, k - 10):k + 10])
+        near = [v for v in near if abs(v - near[len(near) // 2]) <= 1.5]
+        return sum(near) / len(near)
+
+    def error(time, t, offset):         # in quarter frames
+        return round(4 * (t - time - offset))
+
+    seen = collections.Counter(error(s, t, off(s)) for s, t in placed)
+
+    def compare(row, t):
+        """Bytes that agree with a header or the other copy, and that do not."""
+        same = differ = 0
+        for i, (v, shift) in enumerate(zip(row, copy.at(t))):
+            pos = t * FRAME_BYTES + i
+            for w in (heads.get(pos), shift and asm.byte(pos + shift)):
+                if v is not None and w is not None:
+                    same += v == w
+                    differ += v != w
+        return same, differ
+
+    count, order = 0, placed
+    for _ in range(rounds):
+        later = []
+        order = sorted(order)
+        starts = [s for s, _ in order]
+        for time, row in sorted(rest, key=lambda v: v[0]):
+            k = bisect.bisect_left(starts, time)
+            low = order[k - 1][1] if k else -1
+            k = bisect.bisect_right(starts, time)
+            high = order[k][1] if k < len(order) else math.inf
+            offset = off(time)
+            middle, found = int(time + offset), []
+            for t in range(max(low + 1, middle - 3), middle + 5):
+                e = error(time, t, offset)
+                if t in at or t >= high or abs(e) > 8:
+                    continue
+                same, differ = compare(row, t)
+                found.append((math.log((seen[e] + 1) / (len(placed) + 20))
+                              + MATCH * same + MISMATCH * differ,
+                              t, differ <= max(1, same // 8)))
+            found.sort(reverse=True)
+            if found and found[0][2] and (
+                    found[0][0] - found[1][0] >= SURE_MARGIN
+                    if len(found) > 1 else found[0][0] > -4):
+                t = found[0][1]
+                at[t] = len(tl.frames)
+                tl.frames.append(row)
+                slot.append(t)
+                order.append((time, t))
+                count += 1
+            else:
+                later.append((time, row))
+        rest = later
+    return count
 
 
 class Merger:
@@ -878,24 +1391,112 @@ def printable(raw):
                    for v in raw)
 
 
+HEADER_BYTES = 31               # payload of a file header block
+# how files begin: (offset, bytes, extension)
+MAGIC = ((0, b"GIF8", ".GIF"), (0, b"\xff\xd8\xff\xe0", ".JPG"),
+         (6, b"JFIF", ".JPG"), (0, b"<HTML", ".HTM"), (0, b"<html", ".HTM"))
+
+
+def lost_header(blocks, n):
+    """Is block n, the one after the end of a file, a damaged file header?
+
+    A file header or the end of the transmission has to be there."""
+    if n in blocks and blocks[n][0] not in (None, 2):
+        return False
+    for k in range(n + 1, n + 4):           # the first blocks of the file
+        if k in blocks and blocks[k][0] is not None:
+            return blocks[k][0] == 4
+    return False
+
+
+def file_name(raw, length, number, data):
+    """The name of a file; what is lost of it is a '_'. The type is taken
+    from the content then."""
+    name = printable(raw[:length or 12]).replace("?", "_").strip(".")
+    stem, ext = os.path.splitext(name)
+    if "_" in ext or not ext:
+        for at, magic, kind in MAGIC:
+            seen = [v == m for v, m in zip(data[at:], magic) if v is not None]
+            if len(seen) > 2 and all(seen):
+                ext = kind
+    if not stem.strip("_"):
+        stem = f"unnamed-{number}"
+    elif length is None:
+        stem = stem.rstrip("_")
+    name = stem + ext
+    return "".join(c for c in name if c.isalnum() or c in "._-") or "file"
+
+
+def names_from_pages(files):
+    """Names of which a part was lost, from the links in the HTML pages.
+
+    files: {name written: (name as received, content)}. Returns {name written:
+    full name} where only one link without a file is possible."""
+    links = set()
+    for _, data in files.values():
+        text = bytes(v or 0 for v in data)
+        if b"<" in text[:200]:
+            links |= {m.decode("latin-1").upper() for m in re.findall(
+                rb"""(?i)(?:src|href|background)\s*=\s*["']?"""
+                rb"""([\w-]{1,8}\.\w{3})\b""", text)}
+    links -= {name.upper() for name in files}
+    fits, found = {}, {}
+    for name, (raw, data) in files.items():
+        ext = os.path.splitext(name)[1].upper()
+        if None not in raw or sum(v is not None for v in raw) < 2:
+            continue
+        fits[name] = {link for link in links if link.endswith(ext) and all(
+            v is None or (chr(v).upper() == link[i] if i < len(link)
+                          else v <= 32) for i, v in enumerate(raw))}
+    while True:                         # each one found leaves fewer for others
+        single = collections.Counter(
+            min(v) for v in fits.values() if len(v) == 1)
+        sure = {name: min(v) for name, v in fits.items()
+                if len(v) == 1 and single[min(v)] == 1}
+        if not sure:
+            return found
+        found.update(sure)
+        fits = {name: v - set(sure.values()) for name, v in fits.items()
+                if name not in sure}
+
+
+def write_files(blocks, args):
+    """Write the files, and make pages and pictures with gaps readable."""
+    before = repair_pages.pages_made(args.outdir)
+    names, pictures = write_outputs(blocks, args.outdir, args.rate)
+    if not args.as_received:
+        repair_pages.repair(args.outdir, names)
+        if pictures:
+            sys.stdout.flush()
+            tool = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "repair_pictures.py")
+            if subprocess.run([sys.executable, tool, args.outdir]).returncode:
+                print(f"pictures     : {pictures} with gaps are left as they "
+                      "were received")
+    repair_pages.keep_edited(args.outdir, before)
+
+
 def write_outputs(blocks, outdir, rate):
+    """Returns the names of the files, and how many are pictures with gaps."""
     if not blocks:
         print("no blocks recovered")
-        return
+        return [], 0
     first, last = min(blocks), max(blocks)
     if 0 in blocks and len(blocks[0][1]) < 255:
         p = blocks[0][1]
         size = p[6] or 0
         print(f"transmission : '{printable(p[7:7 + size])}', {p[4]} files, "
               f"dated {dos_time(p[:4])}")
-    num, wrote = first, False
+    num, wrote, used, broken, files = first, False, set(), 0, {}
+    after_file = False          # block num - 1 was the end of a file
     while num <= last:
         b = blocks.get(num)
-        if not (b and b[0] == 2 and len(b[1]) < 255):
-            num += 1
+        if not (b and b[0] == 2 and len(b[1]) < 255) and \
+                not (after_file and lost_header(blocks, num)):
+            num, after_file = num + 1, False
             continue
-        p = b[1]
-        name = printable(p[13:13 + (p[12] or 12)]).replace("?", "_").strip(".")
+        p = (b[1] if b else [])[:HEADER_BYTES]
+        p = p + [None] * (HEADER_BYTES - len(p))
         if None in p[4:8]:
             size = None
         else:
@@ -904,14 +1505,17 @@ def write_outputs(blocks, outdir, rate):
         while n <= last and (size is None or len(data) < size):
             b = blocks.get(n)
             if b and len(b[1]) < 255:
-                if size is None and b[0] == 2:
-                    break       # the header of the next file
+                if size is None and (b[0] == 2 or b[0] == 3 and b[2] == "ok"):
+                    break       # the header of the next file, or the end
                 # end-of-file is always followed by another control block; a
                 # lone short block inside a file is a misread header
                 after = blocks.get(n + 1)
                 if size is None and (after is None or len(after[1]) < 255):
+                    if b[0] == 4:           # the rest of the file
+                        data, notes, n = data + b[1], notes + b[3], n + 1
                     break
-                b = None
+                if b[0] != 4 or size is None or size - len(data) > len(b[1]):
+                    b = None
             data += b[1] if b else [None] * 255
             notes += b[3] if b else [None] * 255
             n += 1
@@ -919,7 +1523,14 @@ def write_outputs(blocks, outdir, rate):
         if size is not None:
             data = (data + [None] * max(0, size - got))[:size]
             notes = (notes + [None] * max(0, size - got))[:size]
-        safe = "".join(c for c in name if c.isalnum() or c in "._-") or "file"
+        length = p[12] if p[12] and p[12] <= 12 else None
+        safe = file_name(p[13:25], length, num, data)
+        # two files whose names were not captured would get the same one
+        stem, ext, k = *os.path.splitext(safe), 2
+        while safe.lower() in used:
+            safe, k = f"{stem}-{k}{ext}", k + 1
+        used.add(safe.lower())
+        files[safe] = p[13:25][:length], data
         path = os.path.join(outdir, safe)
         miss = write_file(path, data, 0, notes)
         print(f"file         : {safe}, {len(data)} bytes"
@@ -935,7 +1546,18 @@ def write_outputs(blocks, outdir, rate):
             end = 12 + int.from_bytes(bytes(data[:4]), "little") - 1
             write_preview(path + "_preview.wav", data[54:end], rate,
                           notes[54:end])
-        num, wrote = n, True
+        broken += None in data and safe.upper().endswith(
+            (".GIF", ".JPG", ".JPEG"))
+        wrote, end = True, blocks.get(n)
+        after_file = end is None or end[0] in (None, 3)
+        num = n + after_file
+    for old, new in names_from_pages(files).items():
+        for ext in ("", ".missing.txt", ".estimated.txt", "_preview.wav"):
+            if os.path.isfile(os.path.join(outdir, old + ext)):
+                os.replace(os.path.join(outdir, old + ext),
+                           os.path.join(outdir, new + ext))
+        print(f"name         : {old} is {new}, only this link in the pages fits")
+        files[new] = files.pop(old)
     if not wrote:
         data, notes = [], []
         for n in range(first, last + 1):
@@ -948,6 +1570,7 @@ def write_outputs(blocks, outdir, rate):
               f"{len(data)} payload bytes to {path} "
               f"({share(data, miss, notes)})")
         write_preview(path + "_preview.wav", data, rate, notes)
+    return list(files), broken
 
 
 def main(argv=None):
@@ -971,12 +1594,27 @@ def main(argv=None):
     ap.add_argument("--first-row", type=int, default=0, metavar="N",
                     help="picture row where the data lines begin, for "
                          "--estimate (default: 0)")
+    ap.add_argument("--as-received", action="store_true",
+                    help="leave HTML pages and pictures with gaps as they "
+                         "were received, instead of repairing them")
+    ap.add_argument("--second-field", metavar="LINES",
+                    help="for a video with one field per frame (50 fps): the "
+                         "two data lines of the field sent second; --lines "
+                         "gives those of the first")
     args = ap.parse_args(argv)
 
     require_ffmpeg()
     dims = probe_dimensions(args.input)
     if dims is None:
         ap.error("cannot probe input")
+    if args.second_field:
+        if args.estimate:
+            ap.error("--estimate does not work with --second-field")
+        fields = [[parse_mix(v) for v in spec.split(",")]
+                  for spec in (args.lines, args.second_field)]
+        if not all(len(f) == 2 and all(f) for f in fields):
+            ap.error("--lines and --second-field need two lines each")
+        return recover_fields(args, fields, dims[0])
     mixes = [parse_mix(v) for v in args.lines.split(",")]
     if len(mixes) != 2 or not all(mixes):
         ap.error("--lines needs exactly two lines")
@@ -1053,7 +1691,7 @@ def main(argv=None):
         evidence = clear_evidence(logits, asm, copies, evidence)
     blocks = finish(merge(copies), stats, evidence)
     report(tl, blocks, stats)
-    write_outputs(blocks, args.outdir, args.rate)
+    write_files(blocks, args)
     return 0
 
 
@@ -1067,6 +1705,42 @@ def report(tl, blocks, stats):
     print(f"tracking     : {stats['moved']} frame moves, "
           f"{stats['collisions']} frames without a place, "
           f"{stats['renumbered']} renumbered, {stats['breaks']} breaks")
+
+
+def recover_fields(args, fields, width):
+    """main() for a video that shows one field per frame."""
+    shown = list(read_fields(args.input, width, fields, args.phase,
+                             args.bit_width))
+    frames, start = pair_fields(shown)
+    print(f"frames       : {len(shown)}, {sum(w is not None for w, _ in shown)}"
+          f" with a data field, put together: {len(frames)} broadcast frames")
+    if not frames:
+        print("No frame with both fields: check --lines and --second-field.")
+        return 1
+    global DATA_ADR
+    DATA_ADR = args.adr if args.adr is not None else detect_adr(frames)
+    print(f"data channel : address {DATA_ADR:02X}")
+    fps = probe_fps(args.input)
+    tl, stats = Timeline(frames), collections.Counter()
+    tl.base = field_slots(start, fps)
+    asm = Assembler(tl, stats)
+    asm.run()
+    times = [n * 25 / fps for n in start]
+    Rearranger(asm, times).run()
+    out = [f for f, t in enumerate(asm.slot) if t is None and not tl.repeat[f]]
+    lone = [(n * 25 / fps, row) for n, row in lone_fields(shown)]
+    added = add_frames(asm, times, [(times[f], frames[f]) for f in out] + lone)
+    print(f"placement    : {len(frames) - len(out) + added} frames and single "
+          f"fields placed, {len(out) + len(lone) - added} left out because "
+          "their place is uncertain")
+    for key in ("breaks", "renumbered"):
+        stats[key] = 0
+    copies = list(asm.bodies(asm.number(asm.cut())))
+    blocks = finish(merge(copies), stats)
+    report(tl, blocks, stats)
+    os.makedirs(args.outdir, exist_ok=True)
+    write_files(blocks, args)
+    return 0
 
 
 def recover_all_lines(args, field, width):
@@ -1090,7 +1764,7 @@ def recover_all_lines(args, field, width):
           f"({100 * good / len(blocks):.1f}%) confirmed by their checksum")
     report(tl, blocks, stats)
     os.makedirs(args.outdir, exist_ok=True)
-    write_outputs(blocks, args.outdir, args.rate)
+    write_files(blocks, args)
     return 0
 
 
