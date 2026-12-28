@@ -36,6 +36,7 @@ import sys
 import recover
 from main import probe_dimensions, iter_frames, require_ffmpeg
 from slicer import SliceParams, slice_line
+from version import VERSION
 
 MIN_CONTRAST = 60
 # rows that show different lines agree in about 1 % of their bytes; a weaker
@@ -520,6 +521,8 @@ def find_model(frames, source, width, top_rows, bw, phase, row):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Analyse a capture and suggest the right tool and settings.")
+    ap.add_argument("--version", action="version",
+                    version="videodat-extract " + VERSION)
     ap.add_argument("input")
     ap.add_argument("--width", type=int)
     ap.add_argument("--height", type=int)

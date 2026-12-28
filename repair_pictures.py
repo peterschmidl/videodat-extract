@@ -29,6 +29,8 @@ import sys
 import zlib
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
+from version import VERSION
+
 # the processes would only get in each other's way
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
@@ -259,6 +261,8 @@ def report(job):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Make GIF and JPEG pictures with missing bytes visible.")
+    ap.add_argument("--version", action="version",
+                    version="videodat-extract " + VERSION)
     ap.add_argument("path", nargs="+",
                     help="pictures, or folders written by recover.py")
     ap.add_argument("-o", "--outdir",

@@ -608,7 +608,10 @@ buttons cannot be read.
   `damaged_gif.py` and `damaged_jpeg.py`.
 - `tune.py`: analyses a capture and suggests the tool and its settings.
 - `selftest.py`: tests `main.py`, `recover.py`, `tune.py`, `extract_vdb.py`,
-  `spelling.py`, `repair_pages.py` and `repair_pictures.py` with generated signals and files.
+  `spelling.py`, `repair_pages.py` and `repair_pictures.py` with generated signals
+  and files.
+- `version.py`, [CHANGELOG.md](CHANGELOG.md): the version number, which every tool
+  prints with `--version`, and what changed. Please give it if you report a problem.
 
 ## Provenance
 

@@ -30,6 +30,8 @@ import os
 import re
 import zlib
 
+from version import VERSION
+
 KEPT = "damaged"                # folder for the files as received
 LISTS = "", ".missing.txt", ".estimated.txt"    # a file and what belongs to it
 KNOWN_FIXES = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -428,6 +430,8 @@ def repair(folder, names=()):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Make HTML pages with missing bytes readable.")
+    ap.add_argument("--version", action="version",
+                    version="videodat-extract " + VERSION)
     ap.add_argument("folder", help="folder written by recover.py")
     ap.add_argument("--save", metavar="NAME",
                     help="keep the corrections made by hand in "

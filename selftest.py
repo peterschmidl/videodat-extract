@@ -224,6 +224,20 @@ def read_list(path):
     return out
 
 
+def test_version():
+    """Every tool prints the version, and the changelog begins with it."""
+    from version import VERSION
+    with open("CHANGELOG.md", encoding="utf-8") as f:
+        newest = re.search(r"^## (\S+)", f.read(), re.M)[1]
+    assert newest == VERSION, f"CHANGELOG.md begins with {newest}"
+    for tool in ("main", "recover", "tune", "extract_vdb", "repair_pages",
+                 "repair_pictures", "train_estimate"):
+        said = subprocess.run([sys.executable, tool + ".py", "--version"],
+                              check=True, capture_output=True, text=True)
+        assert said.stdout.strip() == "videodat-extract " + VERSION, tool
+    print("SELFTEST PASSED: --version of all tools")
+
+
 def test_recover():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         print("recover.py test skipped: ffmpeg not found")
@@ -1380,6 +1394,7 @@ def test_database():
 
 if __name__ == "__main__":
     main()
+    test_version()
     test_recover()
     test_start()
     test_interlaced()

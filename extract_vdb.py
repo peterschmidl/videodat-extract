@@ -41,6 +41,7 @@ except ImportError:
     sys.exit("error: extract_vdb.py needs numpy (python -m pip install numpy)")
 
 import spelling
+from version import VERSION
 
 SCREEN = 640, 480
 KINDS = {0x000: "", 0x001: "list", 0x010: "page", 0x014: "text",
@@ -1681,6 +1682,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Unpack a VideoDat database (.VDB): pages, texts, "
                     "pictures and sounds.")
+    ap.add_argument("--version", action="version",
+                    version="videodat-extract " + VERSION)
     ap.add_argument("input", help="the .VDB file")
     ap.add_argument("-o", "--outdir",
                     help="output folder (default: name of the .VDB without "

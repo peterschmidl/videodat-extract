@@ -35,6 +35,7 @@ import sys
 
 from slicer import SliceParams, slice_line, DEFAULT_BIT_WIDTH
 from decode import VideoDatDecoder
+from version import VERSION
 
 
 def require_ffmpeg():
@@ -107,6 +108,8 @@ def parse_lines(spec):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Extract VideoDat data from a VBI-preserving video capture.")
+    ap.add_argument("--version", action="version",
+                    version="videodat-extract " + VERSION)
     ap.add_argument("input", help="input video file (or raw gray stream / '-')")
     ap.add_argument("-o", "--outdir", default="videodat_out",
                     help="output directory (default: videodat_out)")

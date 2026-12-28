@@ -44,6 +44,7 @@ import estimate
 import recover
 from estimate import FRAME_BYTES, HALF, OFFSETS, ROWS, SUB, known_bits
 from main import probe_dimensions, require_ffmpeg
+from version import VERSION
 
 
 class Net(nn.Module):
@@ -359,6 +360,8 @@ def top_rows(buf, width, first):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Train a model for recover.py --estimate.")
+    ap.add_argument("--version", action="version",
+                    version="videodat-extract " + VERSION)
     ap.add_argument("input", nargs="+", help="one or more recordings")
     ap.add_argument("-o", "--output", default="model.npz")
     ap.add_argument("--lines", nargs="+", default=["0,2"])

@@ -78,6 +78,7 @@ import wave
 
 import repair_pages
 from main import probe_dimensions, require_ffmpeg
+from version import VERSION
 
 FRAME_BYTES = 40                # 2 fields x 2 lines x 10 bytes
 BLOCK_SPACING = 268             # average, including the secondary channel
@@ -1584,6 +1585,8 @@ def write_outputs(blocks, outdir, rate):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Recover VideoDat blocks from a deinterlaced capture.")
+    ap.add_argument("--version", action="version",
+                    version="videodat-extract " + VERSION)
     ap.add_argument("input")
     ap.add_argument("-o", "--outdir", default="videodat_out")
     ap.add_argument("--lines", default="0,2",
