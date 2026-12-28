@@ -79,10 +79,10 @@ slicer["Line slicer<br/>[slicer.py]"]
 decode["Block decoder<br/>[decode.py]"]
 recover["File recovery<br/>[recover.py]"]
 estimate["Byte estimator<br/>[estimate.py]"]
+repair_pictures["Picture repair<br/>[repair_pictures.py]"]
+repair_pages["Page repair<br/>[repair_pages.py]"]
 extract_vdb["Magazine builder<br/>[extract_vdb.py]"]
 spelling["Spelling correction<br/>[spelling.py]"]
-repair_pages["Page repair<br/>[repair_pages.py]"]
-repair_pictures["Picture repair<br/>[repair_pictures.py]"]
 damaged_gif["GIF repair<br/>[damaged_gif.py]"]
 damaged_jpeg["JPEG repair<br/>[damaged_jpeg.py]"]
 vdb["VDB database<br/>(.VDB file)"]
@@ -94,8 +94,8 @@ main --> slicer --> decode
 main --> vdb
 recover --> vdb
 recover --> estimate
-recover --> repair_pages
 recover --> repair_pictures
+recover --> repair_pages
 vdb --> extract_vdb --> spelling
 repair_pictures --> damaged_gif
 repair_pictures --> damaged_jpeg
