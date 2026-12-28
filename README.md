@@ -578,6 +578,82 @@ buttons cannot be read.
   `selftest.py` covers `tune.py` only for complete recordings and for those with
   blended lines and with one field per frame.
 
+## Architecture
+
+How the scripts work together. A click on a box opens the file.
+
+```mermaid
+%% Based on https://gitdiagram.com/peterschmidl/videodat-extract
+flowchart TD
+
+node_captured_video["Captured video"]
+node_tune["Settings finder<br/>[tune.py]"]
+
+subgraph group_signal_slicing["Complete recordings"]
+  node_videodat_extractor["VideoDat extractor<br/>[main.py]"]
+  node_line_slicer["Line slicer<br/>[slicer.py]"]
+  node_block_decoder["Block decoder<br/>[decode.py]"]
+end
+
+subgraph group_stream_decoding["Recordings with gaps"]
+  node_file_recovery["File recovery<br/>[recover.py]"]
+  node_byte_estimator["Byte estimator<br/>[estimate.py]"]
+end
+
+node_vdb_file["VDB database<br/>(.VDB file)"]
+
+subgraph group_magazine_reconstruction["Magazine reconstruction"]
+  node_vdb_magazine_builder["VDB magazine builder<br/>[extract_vdb.py]"]
+  node_spelling_data["Spelling correction<br/>[spelling.py]"]
+  node_page_repair["Page repair<br/>[repair_pages.py]"]
+  node_picture_repair["Picture repair<br/>[repair_pictures.py]"]
+  node_gif_repair["GIF repair<br/>[damaged_gif.py]"]
+  node_jpeg_repair["JPEG repair<br/>[damaged_jpeg.py]"]
+end
+
+node_captured_video -->|"is analysed first"| node_tune
+node_captured_video -->|"is decoded"| node_videodat_extractor
+node_captured_video -->|"is decoded"| node_file_recovery
+node_tune -.->|"suggests command"| node_videodat_extractor
+node_tune -.->|"suggests command"| node_file_recovery
+node_videodat_extractor -->|"slices lines"| node_line_slicer
+node_videodat_extractor -->|"decodes stream"| node_block_decoder
+node_videodat_extractor -->|"writes"| node_vdb_file
+node_file_recovery -->|"writes"| node_vdb_file
+node_file_recovery -->|"estimates bytes"| node_byte_estimator
+node_file_recovery -->|"repairs pages"| node_page_repair
+node_file_recovery -->|"repairs pictures"| node_picture_repair
+node_vdb_file -->|"is unpacked"| node_vdb_magazine_builder
+node_vdb_magazine_builder -->|"corrects letters"| node_spelling_data
+node_picture_repair -->|"known fixes"| node_page_repair
+node_picture_repair -->|"repairs GIF"| node_gif_repair
+node_picture_repair -->|"repairs JPEG"| node_jpeg_repair
+
+click node_tune "https://github.com/peterschmidl/videodat-extract/blob/master/tune.py"
+click node_videodat_extractor "https://github.com/peterschmidl/videodat-extract/blob/master/main.py"
+click node_line_slicer "https://github.com/peterschmidl/videodat-extract/blob/master/slicer.py"
+click node_block_decoder "https://github.com/peterschmidl/videodat-extract/blob/master/decode.py"
+click node_file_recovery "https://github.com/peterschmidl/videodat-extract/blob/master/recover.py"
+click node_byte_estimator "https://github.com/peterschmidl/videodat-extract/blob/master/estimate.py"
+click node_vdb_magazine_builder "https://github.com/peterschmidl/videodat-extract/blob/master/extract_vdb.py"
+click node_page_repair "https://github.com/peterschmidl/videodat-extract/blob/master/repair_pages.py"
+click node_picture_repair "https://github.com/peterschmidl/videodat-extract/blob/master/repair_pictures.py"
+click node_gif_repair "https://github.com/peterschmidl/videodat-extract/blob/master/damaged_gif.py"
+click node_jpeg_repair "https://github.com/peterschmidl/videodat-extract/blob/master/damaged_jpeg.py"
+click node_spelling_data "https://github.com/peterschmidl/videodat-extract/blob/master/spelling.py"
+
+classDef toneBlue fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#172554
+classDef toneAmber fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f
+classDef toneMint fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#14532d
+classDef toneRose fill:#ffe4e6,stroke:#e11d48,stroke-width:1.5px,color:#881337
+classDef toneIndigo fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#312e81
+class node_videodat_extractor,node_line_slicer,node_block_decoder toneBlue
+class node_file_recovery,node_byte_estimator toneAmber
+class node_vdb_magazine_builder,node_spelling_data,node_page_repair,node_picture_repair,node_gif_repair,node_jpeg_repair toneMint
+class node_tune toneRose
+class node_captured_video,node_vdb_file toneIndigo
+```
+
 ## Files
 
 - `slicer.py`: sample-level front-end (`VBI_decode_line`, `VBI_VDatScan`,
