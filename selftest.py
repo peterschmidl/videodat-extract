@@ -17,6 +17,9 @@ A fourth test makes a 50 fps recording that shows one field per frame and has
 lost whole frames, and checks tune.py and recover.py --second-field. It needs
 ffmpeg.
 
+A fifth test makes an interlaced MPEG-2 file, as on a DVD, and checks tune.py
+and main.py, and recover.py with dropouts in it. It needs ffmpeg.
+
 The last tests pack pictures and a small database and check extract_vdb.py with
 intact and damaged copies of them. They need numpy.
 """
@@ -285,6 +288,64 @@ def test_start():
     assert len(got) == len(content), f"{len(got)} bytes"
     assert all(got[i] == v for i, v in enumerate(content) if i not in gaps)
     print("SELFTEST PASSED: recover.py at the start of a transmission")
+
+
+def test_interlaced():
+    """An interlaced recording as on a DVD, with all data lines: tune.py says
+    how main.py has to be called, and that reads it without an error."""
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("test of an interlaced recording skipped: ffmpeg not found")
+        return
+    content = random.Random(4).randbytes(255 * 20)
+    tmp = tempfile.mkdtemp(prefix="vdat_")
+    lines, video = os.path.join(tmp, "lines.mkv"), os.path.join(tmp, "D.VOB")
+    # the first field shows its two lines in rows 0 and 2, the second one in
+    # rows 1 and 3
+    write_video(wdr_stream(content), lines, 720, 6.9, 24,
+                [(20, *(180 * (row == k) for k in range(4)))
+                 for row in range(4)],
+                lambda now, before: (now[:10], now[20:30],
+                                     now[10:20], now[30:40]))
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", lines,
+                    "-vf", "pad=720:576", "-pix_fmt", "yuv420p",
+                    "-c:v", "mpeg2video", "-b:v", "5M",
+                    "-flags", "+ilme+ildct", video], check=True)
+    said = subprocess.run([sys.executable, "tune.py", video], check=True,
+                          capture_output=True, text=True).stdout
+    found = re.search(r"main\.py .* (--lines .*) -o out", said)
+    assert found, said
+    options = found[1].split()
+    assert options[1] == "0,2,1,3", said
+    outdir = os.path.join(tmp, "out")
+    subprocess.run([sys.executable, "main.py", video, *options, "-o", outdir],
+                   check=True)
+    with open(os.path.join(outdir, "CC", "TEST.BIN"), "rb") as f:
+        assert f.read() == content
+
+    # The same with lost frames, repeated ones and spoilt lines: recover.py
+    # has to put the rest into the right place, and to list what is missing.
+    found = re.search(r"recover\.py .* (--lines .*) -o out", said)
+    assert found and found[1].split()[1] == "0,2,1,3", said
+    worse = os.path.join(tmp, "worse.mkv")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", lines, "-vf",
+                    "select='not(eq(mod(n,53),20))',"
+                    "drawbox=y=1:h=1:color=black:t=fill:"
+                    "enable='eq(mod(n,23),5)',"
+                    "loop=loop=1:size=1:start=90", "-fps_mode", "passthrough",
+                    "-c:v", "ffv1", "-pix_fmt", "gray", worse], check=True)
+    outdir = os.path.join(tmp, "out2")
+    subprocess.run([sys.executable, "recover.py", worse,
+                    *found[1].split(), "-o", outdir], check=True)
+    path = os.path.join(outdir, "TEST.BIN")
+    gaps = read_list(path + ".missing.txt") \
+        if os.path.exists(path + ".missing.txt") else set()
+    with open(path, "rb") as f:
+        got = f.read()
+    assert len(got) == len(content) and len(gaps) < 0.02 * len(content), \
+        f"{len(got)} bytes, {len(gaps)} missing"
+    assert all(got[i] == v for i, v in enumerate(content) if i not in gaps)
+    print("SELFTEST PASSED: main.py and recover.py with an interlaced "
+          "recording")
 
 
 def test_dropped_frames():
@@ -1321,6 +1382,7 @@ if __name__ == "__main__":
     main()
     test_recover()
     test_start()
+    test_interlaced()
     test_dropped_frames()
     test_clear_lines()
     test_blended()

@@ -28,6 +28,7 @@ Use --lines to point at the right rows and tools/tune.py to find them.
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -54,10 +55,12 @@ def probe_dimensions(path):
              "-of", "csv=p=0:s=x", path],
             stderr=subprocess.STDOUT,
         )
-        w, h = out.decode().strip().split("x")
-        return int(w), int(h)
-    except (OSError, ValueError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError):
         return None
+    # MPEG-2 files, such as those of a DVD, give "720x576x", and there may be
+    # warnings in front of it
+    size = re.search(r"^(\d+)x(\d+)", out.decode(errors="replace"), re.M)
+    return (int(size[1]), int(size[2])) if size else None
 
 
 def iter_frames(path, width, height, raw_input, start=0):

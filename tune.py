@@ -618,9 +618,18 @@ def main(argv=None):
         print("\nThe recording is complete: use main.py\n")
         print(f"  {python} main.py {quoted} --lines {lines} {geometry} "
               f"--auto-threshold{raw} -o out")
-        if res["good"] < 0.9 * res["total"]:
-            print("\nSome blocks are damaged (noisy signal), so files may "
-                  "contain errors.")
+        if args.raw_input:
+            if res["good"] < 0.9 * res["total"]:
+                print("\nSome blocks are damaged (noisy signal), so files may "
+                      "contain errors.")
+            return 0
+        print("\n" + ("Some blocks are damaged already. "
+                      if res["good"] < res["total"] else "")
+              + "If the tape has dropouts or frames were\nlost, main.py "
+              "reports crc errors or files are missing. Then use recover.py,\n"
+              "which fills such gaps from the second copy of each block:\n")
+        print(f"  {python} recover.py {quoted} --lines {lines} {geometry} "
+              "-o out")
         return 0
 
     if len(rows) > 2 and not args.raw_input and top_rows >= 8:

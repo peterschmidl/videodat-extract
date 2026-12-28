@@ -34,6 +34,11 @@ With --estimate, gaps are filled from the faint remains of the second field
 these lines are read again with a filter; uncertain bytes then count as
 estimated.
 
+A complete capture shows all four lines of a frame. main.py can read it as well,
+but loses a block with every line that a dropout spoils. With all four lines in
+--lines, in the order they were sent, this tool fills such gaps from the second
+copy of the block.
+
 Some captures still hold both fields, but blended together because the picture
 was scaled to 480 rows. With --estimate and a model made for them, all four data
 lines of each frame are read; --lines is not used then.
@@ -49,6 +54,8 @@ uncertain is left out. Fields without their partner are added last.
 
     python recover.py capture.mp4 -o out
     python recover.py capture.mp4 -o out --estimate
+    python recover.py capture.mkv -o out --lines 0,2,1,3 --bit-width 6.77 \\
+        --phase 27.5
     python recover.py WDR_4_97.mp4 -o out --lines 2,5 --second-field 4,7 \\
         --bit-width 9.0 --phase 46.6
     python recover.py WDR_1999.mp4 -o out --bit-width 6.0 --phase 35.5 \\
@@ -161,7 +168,8 @@ def slice_mix(buf, width, mix, grid):
 
 
 def read_lines(path, width, mixes, phase, bit_width, tap=None, tap_rows=8):
-    """Yield per frame a list of 20 byte values (None where a line is bad).
+    """Yield per frame a list of 10 byte values for each line (None where a
+    line is bad).
 
     tap: is called with the top rows of each frame (at least tap_rows)."""
     nrows = max(max(m) for m in mixes) + 1
@@ -1578,8 +1586,11 @@ def main(argv=None):
         description="Recover VideoDat blocks from a deinterlaced capture.")
     ap.add_argument("input")
     ap.add_argument("-o", "--outdir", default="videodat_out")
-    ap.add_argument("--lines", default="0,2", help="the two data lines, each a row or a weighted mix of "
-                         "rows such as 2+3*0.8-1*0.15")
+    ap.add_argument("--lines", default="0,2",
+                    help="the two data lines, each a row or a weighted mix of "
+                         "rows such as 2+3*0.8-1*0.15; for a complete "
+                         "recording all four in the order they were sent, "
+                         "usually 0,2,1,3")
     ap.add_argument("--bit-width", type=float, default=8.02)
     ap.add_argument("--phase", type=float, default=35.0)
     ap.add_argument("--adr", type=lambda v: int(v, 16),
@@ -1616,8 +1627,11 @@ def main(argv=None):
             ap.error("--lines and --second-field need two lines each")
         return recover_fields(args, fields, dims[0])
     mixes = [parse_mix(v) for v in args.lines.split(",")]
-    if len(mixes) != 2 or not all(mixes):
-        ap.error("--lines needs exactly two lines")
+    if len(mixes) not in (2, 4) or not all(mixes):
+        ap.error("--lines needs two lines, or all four")
+    if len(mixes) == 4 and args.estimate:
+        ap.error("--estimate reads a faint second field; with all four lines "
+                 "there is none")
     field = clear = None
     if args.estimate:
         try:
@@ -1649,7 +1663,7 @@ def main(argv=None):
 
     bad = sum(v is None for f in frames for v in f[::10])
     print(f"frames       : {len(frames)}, unreadable lines: {bad}"
-          f" of {2 * len(frames)}")
+          f" of {len(mixes) * len(frames)}")
     global DATA_ADR
     DATA_ADR = args.adr if args.adr is not None else detect_adr(frames)
     print(f"data channel : address {DATA_ADR:02X}")
@@ -1662,6 +1676,8 @@ def main(argv=None):
         return tl, fit, stats, asm, asm.run()
 
     tl, fit, stats, asm, found = place(frames)
+    if len(mixes) == 4:
+        found = place_lost(asm, list(range(len(frames))))
     logits = None
     if clear:
         # Read the clear lines again with a filter. The copies of the blocks
@@ -1695,6 +1711,27 @@ def main(argv=None):
     return 0
 
 
+def place_lost(asm, times, lone=()):
+    """Find out where whole frames were lost, and leave out those whose place
+    stays uncertain. Returns the numbered blocks.
+
+    times: when the video shows each frame; lone: single fields without a
+    place, as [(time, 40 bytes)]."""
+    frames, placed = asm.tl.frames, len(asm.tl.frames)
+    Rearranger(asm, times).run()
+    out = [f for f, t in enumerate(asm.slot)
+           if t is None and not asm.tl.repeat[f] and any(
+               v is not None for v in frames[f])]
+    rest = [(times[f], frames[f]) for f in out] + list(lone)
+    added = add_frames(asm, times, rest)
+    print(f"placement    : {placed - len(out) + added} frames "
+          f"{'and single fields ' if lone else ''}placed, "
+          f"{len(rest) - added} left out because their place is uncertain")
+    for key in ("breaks", "renumbered"):
+        asm.stats[key] = 0
+    return asm.number(asm.cut())
+
+
 def report(tl, blocks, stats):
     states = collections.Counter(b[2] for b in blocks.values())
     print(f"headers      : {len(tl.anchors)}")
@@ -1725,17 +1762,9 @@ def recover_fields(args, fields, width):
     tl.base = field_slots(start, fps)
     asm = Assembler(tl, stats)
     asm.run()
-    times = [n * 25 / fps for n in start]
-    Rearranger(asm, times).run()
-    out = [f for f, t in enumerate(asm.slot) if t is None and not tl.repeat[f]]
-    lone = [(n * 25 / fps, row) for n, row in lone_fields(shown)]
-    added = add_frames(asm, times, [(times[f], frames[f]) for f in out] + lone)
-    print(f"placement    : {len(frames) - len(out) + added} frames and single "
-          f"fields placed, {len(out) + len(lone) - added} left out because "
-          "their place is uncertain")
-    for key in ("breaks", "renumbered"):
-        stats[key] = 0
-    copies = list(asm.bodies(asm.number(asm.cut())))
+    found = place_lost(asm, [n * 25 / fps for n in start],
+                       [(n * 25 / fps, row) for n, row in lone_fields(shown)])
+    copies = list(asm.bodies(found))
     blocks = finish(merge(copies), stats)
     report(tl, blocks, stats)
     os.makedirs(args.outdir, exist_ok=True)

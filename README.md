@@ -15,6 +15,7 @@ still contains those lines and recovers the data.
 | Your capture | Tool |
 |---|---|
 | Every VideoDat line survives, in order (both fields, no dropped frames) | `main.py` |
+| All four VideoDat lines are there, but the tape has dropouts or frames were lost | `recover.py` with all four lines in `--lines` |
 | Deinterlaced and/or frame-rate converted video, e.g. a typical MP4 | `recover.py`, usually with `--estimate` |
 | Both fields are there, but the picture was scaled to 480 rows (e.g. 640x480), so neighbouring data lines are blended | `recover.py` with `--estimate` and a model that separates the lines |
 | Each frame shows only one field, the two fields in turn (video at 50 frames per second) | `recover.py` with `--second-field` |
@@ -180,6 +181,18 @@ capture to capture. You don't have to work them out yourself: `tune.py` measures
 them. (The built-in defaults of `main.py`, rows 17 and 18 with 17.73 samples per
 bit, are those of the original BT848 capture card and rarely fit a video file.)
 
+### How to digitise a tape
+
+- 720x576 pixels, 25 frames per second, with both fields: no scaling, no
+  deinterlacing, no cropping at the top. The data is in the first four rows.
+- Lossless (FFV1, HuffYUV) if possible, otherwise DV, MPEG-2 at 6 to 8 Mbit/s, as
+  on a DVD, or interlaced H.264 at high quality. The `.VOB` files of a DVD can be
+  read directly; copy them instead of converting them.
+- Switch off the noise reduction of the recorder: it mixes successive pictures, but
+  the data is different in each. White must not be clipped.
+- Switch off options that drop or insert frames to keep the sound in sync.
+- Try one minute first: `tune.py` should find four different data lines.
+
 ## Usage: `tune.py`
 
 ```sh
@@ -266,6 +279,9 @@ the files written.
 | `--no-invert` | disable the NRZ inversion (final XOR 0xFF) |
 | `--raw-input --width W --height H` | input is a raw gray8 stream |
 
+If blocks have a wrong checksum or files are missing, use `recover.py` with the
+same `--lines`, `--bit-width` and `--phase` (see below).
+
 ## Usage: `recover.py`
 
 ```sh
@@ -285,6 +301,19 @@ python recover.py capture.mp4 -o out
 | `--second-field 4,7` | the data lines of the other field, if each frame shows only one field; `--lines` then gives those of the field sent first (see below) |
 
 The defaults fit an 854x474 capture whose data sits in rows 0 and 2.
+
+A complete capture (see "How to digitise a tape") has all four data lines. Give
+them in the order they were sent, as for `main.py`; `tune.py` prints the command:
+
+```sh
+python recover.py capture.mkv --lines 0,2,1,3 --bit-width 6.77 --phase 27.5 -o out
+```
+
+Everything is sent twice, so a spoilt line or a lost frame can be filled from the
+second copy. In tests with a synthetic signal, with 2 % of the lines spoilt or 5 %
+of the frames lost, more than 99 % of the file came back and no byte was wrong,
+while `main.py` lost most of it. `--estimate` is not used here, as there is no
+faint field.
 
 ## Estimating the missing field (`--estimate`)
 
@@ -388,7 +417,7 @@ almost as good, puts somewhere else is left out, and its bytes count as missing.
 `recover.py` prints how many frames that affects:
 
 ```
-placement    : 30876 frames and single fields placed, 2720 left out because their place is uncertain
+placement    : 30280 frames and single fields placed, 2720 left out because their place is uncertain
 ```
 
 ## HTML pages with gaps (`repair_pages.py`)
@@ -544,9 +573,10 @@ buttons cannot be read.
   March and June 1995). Programme entries, monochrome pictures on pages and
   older picture formats are only supported as far as the format description
   goes.
-- `main.py` has only been tested with synthetic signals so far, because no
-  complete real recording was available. `selftest.py` covers `tune.py` only
-  for recordings with blended lines and with one field per frame.
+- `main.py`, and `recover.py` with all four lines, have only been tested with
+  synthetic signals so far, because no complete real recording was available.
+  `selftest.py` covers `tune.py` only for complete recordings and for those with
+  blended lines and with one field per frame.
 
 ## Files
 
