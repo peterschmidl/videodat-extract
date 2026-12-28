@@ -182,6 +182,24 @@ transmitted twice. The 1995 and 1999 recordings also carry a second channel
 (ADR `01`, KEY 5/6) that is not decoded. In the PRO7 variant, the same numbers
 stand for filler data (5) and a clock (6), so it is probably the same here.
 
+This is what the four data lines of one broadcast frame look like, here from the
+recording of Computerclub from April 1997. Each line is stretched in height, and the colours only
+tell the lines apart. Bright is high, dark is low:
+
+![The four data lines of one frame as coloured bar patterns, two from the upper and two from the lower field](docs/four-data-lines.png)
+
+These 40 bytes are a piece of an HTML page (`⏎` is a line feed):
+
+| Line | Bytes |
+|---|---|
+| 1 | `/FONT></LI` |
+| 2 | `>⏎</UL>⏎⏎<` |
+| 3 | `P><FONT FA` |
+| 4 | `CE="Arial"` |
+
+The rows are those of the video file, in which each frame shows one field (see
+[One field per frame](#one-field-per-frame---second-field)).
+
 ## Background
 
 The WDR VideoDat makers described the system on videodat.de, which is preserved
@@ -674,6 +692,7 @@ buttons cannot be read.
   `repair_pages.py`.
 - `repair_pictures.py`: makes GIF and JPEG pictures with gaps visible, with
   `damaged_gif.py` and `damaged_jpeg.py`.
+- `docs/`: the picture in this README.
 - `tune.py`: analyses a capture and suggests the tool and its settings.
 - `selftest.py`: tests `main.py`, `recover.py`, `tune.py`, `extract_vdb.py`,
   `spelling.py`, `repair_pages.py` and `repair_pictures.py` with generated signals
