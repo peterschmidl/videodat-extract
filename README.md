@@ -177,15 +177,15 @@ sync 0x56 0xAE | ADR | SYS(interleave,length) | LBN | KEY | payload | CSL CSH
 KEY: 0=SOT 1=EOT 2=SOF 3=EOF 4=DATA
 ```
 
-Each byte is sent as 10 bits (start bit high, 8 inverted data bits LSB first,
-stop bit low), 10 bytes per line, two lines per field. Every group of blocks is
-transmitted twice. The 1995 and 1999 recordings also carry a second channel
+Each byte is sent as 10 bits: a start bit (0), 8 data bits with the lowest first,
+and a stop bit (1). A 0 is sent as white and a 1 as black. There are 10 bytes per
+line and two lines per field. Every group of blocks is transmitted twice. The 1995 and 1999 recordings also carry a second channel
 (ADR `01`, KEY 5/6) that is not decoded. In the PRO7 variant, the same numbers
 stand for filler data (5) and a clock (6), so it is probably the same here.
 
 This is what the four data lines of one broadcast frame look like, here from the
 recording of Computerclub from April 1997. Each line is stretched in height, and the colours only
-tell the lines apart. Bright is high, dark is low:
+tell the lines apart. Bright is 0, dark is 1:
 
 ![The four data lines of one frame as coloured bar patterns, two from the upper and two from the lower field](docs/four-data-lines.png)
 
