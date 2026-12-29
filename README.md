@@ -178,10 +178,17 @@ KEY: 0=SOT 1=EOT 2=SOF 3=EOF 4=DATA
 ```
 
 Each byte is sent as 10 bits: a start bit (0), 8 data bits with the lowest first,
-and a stop bit (1). A 0 is sent as white and a 1 as black. There are 10 bytes per
-line and two lines per field. Every group of blocks is transmitted twice. The 1995 and 1999 recordings also carry a second channel
-(ADR `01`, KEY 5/6) that is not decoded. In the PRO7 variant, the same numbers
-stand for filler data (5) and a clock (6), so it is probably the same here.
+and a stop bit (1). There are 10 bytes per line and two lines per field.
+
+| Picture | Signal level | Bit value |
+|---|---|---|
+| white | high (0.93 V) | **0** |
+| black | low (0.3 V) | **1** |
+
+Every group of blocks is transmitted twice. The 1995 and 1999 recordings also
+carry a second channel (ADR `01`, KEY 5/6) that is not decoded. In the PRO7
+variant, the same numbers stand for filler data (5) and a clock (6), so it is
+probably the same here.
 
 This is what the four data lines of one broadcast frame look like, here from the
 recording of Computerclub from April 1997. Each line is stretched in height, and the colours only
