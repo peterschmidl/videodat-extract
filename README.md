@@ -6,9 +6,10 @@ Windows/BT848 capture application into a small, dependency-light Python tool.
 
 VideoDat was an analog datacasting system that embedded binary data into a PAL
 TV signal, used, among others, by the **WDR Computerclub** to broadcast software
-and files. WDR placed the data in the **first two picture lines of each field**,
-just below the vertical blanking interval. This tool takes a video capture that
-still contains those lines and recovers the data.
+and files. WDR placed the data at the **top of the picture**, in the second and
+third line of each field, just below the vertical blanking interval (VBI) and not
+inside it. This tool takes a video capture that still contains those lines and
+recovers the data.
 
 ## Which tool to use
 
@@ -220,11 +221,15 @@ recordings made before October 1993 will not work:
 | from October 1993 | 10 bytes per line, two lines per field | 1,000 bytes/s | yes |
 
 The current format uses lines 24 and 25 of the first field and lines 337 and 338
-of the second. The signal was designed to survive home video recorders, so VHS
-tapes can still contain it.
+of the second. These lines are part of the picture, not of the blanking interval,
+which WDR already used for teletext, VPS and test signals (see
+[Structure of the TV picture](https://web.archive.org/web/20020210134523/http://www.videodat.de/about2.html)).
+The signal was designed to survive home video recorders, so VHS tapes can still
+contain it.
 
 Channel Videodat, the commercial service on PRO7, used the same line signal on
-three lines inside the blanking interval. Its packets have four more header
+three lines per field inside the blanking interval, so a 576-line recording does
+not contain it. Its packets have four more header
 bytes and a scrambled payload, so **this tool cannot decode PRO7 recordings**.
 See the related projects below.
 
@@ -270,7 +275,13 @@ bit, are those of the original BT848 capture card and rarely fit a video file.)
 ### How to digitise a tape
 
 - 720x576 pixels, 25 frames per second, with both fields: no scaling, no
-  deinterlacing, no cropping at the top. The data is in the first four rows.
+  deinterlacing, no cropping at the top. The data is normally in rows 2 to 5,
+  counted from 0; some devices shift the picture by a few rows.
+- A VBI recording is not needed. WDR VideoDat is
+  [not in the blanking interval](#background) but in lines 24, 25, 337 and 338,
+  which belong to the 576 picture lines. Many VBI-only recordings even end just
+  before these lines. Full-height recordings with more than 576 lines also work, if
+  they are not scaled.
 - Lossless (FFV1, HuffYUV) if possible, otherwise DV, MPEG-2 at 6 to 8 Mbit/s, as
   on a DVD, or interlaced H.264 at high quality. The `.VOB` files of a DVD can be
   read directly; copy them instead of converting them.

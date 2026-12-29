@@ -7,8 +7,8 @@
 """
 videodat-extract -- standalone VideoDat decoder.
 
-Reads a VBI-preserving video capture, slices VideoDat data out of the
-configured scanlines, and writes both:
+Reads a video capture that still contains the VideoDat lines, slices the
+data out of the configured image rows, and writes both:
 
   * the raw sliced byte stream      -> <outdir>/VideoDat.raw
   * the reconstructed payload files -> <outdir>/<dir>/<files>
@@ -22,8 +22,11 @@ Input handling:
   - a raw grayscale stream can be fed directly with --raw-input
     together with --width/--height.
 
-The capture MUST preserve the VBI scanlines (lines 17/18) as image rows.
-Use --lines to point at the right rows and tools/tune.py to find them.
+The capture MUST contain the VideoDat lines as image rows. WDR sent them in
+lines 24, 25, 337 and 338, at the top of the picture and not in the vertical
+blanking interval (VBI), so a 576-line capture that is not cropped has them.
+Use --lines to point at the right rows and tune.py to find them. The default
+rows 17 and 18 are those of the original BT848 capture, not broadcast lines.
 """
 
 import argparse
@@ -107,7 +110,8 @@ def parse_lines(spec):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Extract VideoDat data from a VBI-preserving video capture.")
+        description="Extract VideoDat data from a video capture that "
+                    "still contains the VideoDat lines.")
     ap.add_argument("--version", action="version",
                     version="videodat-extract " + VERSION)
     ap.add_argument("input", help="input video file (or raw gray stream / '-')")
