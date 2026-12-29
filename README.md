@@ -198,15 +198,17 @@ tell the lines apart. Bright is 0, dark is 1:
 
 These 40 bytes are a piece of an HTML page (`⏎` is a line feed):
 
-| Line | Bytes |
-|---|---|
-| 1 | `/FONT></LI` |
-| 2 | `>⏎</UL>⏎⏎<` |
-| 3 | `P><FONT FA` |
-| 4 | `CE="Arial"` |
+| Line | Broadcast line | Bytes |
+|---|---|---|
+| 1 | 24 | `/FONT></LI` |
+| 2 | 25 | `>⏎</UL>⏎⏎<` |
+| 3 | 337 | `P><FONT FA` |
+| 4 | 338 | `CE="Arial"` |
 
-The rows are those of the video file, in which each frame shows one field (see
-[One field per frame](#one-field-per-frame---second-field)).
+The row numbers apply only to this video file, which was scaled to 720 rows and
+shows one field per frame (see
+[One field per frame](#one-field-per-frame---second-field)). In a standard
+576-line recording, the four lines are in rows 2, 4, 3 and 5.
 
 ## Background
 
